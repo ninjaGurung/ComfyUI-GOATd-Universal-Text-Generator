@@ -11,6 +11,7 @@ import "./context.js";
 const generatorTypes = new Set(["GOATUniversalTextGenerator", "UniversalLLM"]);
 const previewName = "generated_text";
 const inputOrderPending = Symbol("goatInputOrderPending");
+const configuringInputs = Symbol("goatConfiguringInputs");
 const textAreaControl = Symbol("goatTextArea");
 const copyResetTimer = Symbol("goatCopyResetTimer");
 const areaTitles = { prompt_idea: "Prompt Idea", system_prompt: "System Prompt", generated_text: "Output" };
@@ -33,7 +34,10 @@ function orderGeneratorInputs(node) {
     const inputs = node.inputs ?? [];
     const ordered = [
         ...inputs.filter((input) => input.widget),
-        ...inputs.filter((input) => !input.widget && input.name !== "clip" && input.name !== "settings"),
+        ...["images", "videos", "audios"].flatMap((group) => inputs
+            .filter((input) => !input.widget && input.name.startsWith(`${group}.`))
+            .sort((a, b) => Number(a.name.match(/\d+$/)[0]) - Number(b.name.match(/\d+$/)[0]))),
+        ...inputs.filter((input) => !input.widget && !/^(images|videos|audios)\./.test(input.name) && input.name !== "clip" && input.name !== "settings"),
         ...inputs.filter((input) => !input.widget && input.name === "clip"),
         ...inputs.filter((input) => !input.widget && input.name === "settings"),
     ];
@@ -61,7 +65,7 @@ function scheduleInputOrder(node) {
     node[inputOrderPending] = requestAnimationFrame(() => {
         try {
             trimUnusedMediaInputs(node);
-            // Restore notifications skipped when Autogrow shifted slots during loading.
+            // Grow a missing spare slot after the saved references have been restored.
             for (const [group, limit] of [["images", 10], ["videos", 4], ["audios", 6]]) {
                 const input = node.inputs.filter((input) => input.name.startsWith(`${group}.`)).at(-1);
                 if (!input || Number(input.name.match(/\d+$/)[0]) >= limit) continue;
@@ -267,9 +271,30 @@ app.registerExtension({
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (!generatorTypes.has(nodeData.name)) return;
 
+        if (nodeData.name === "GOATUniversalTextGenerator") {
+            const configure = nodeType.prototype.configure;
+            nodeType.prototype.configure = function () {
+                this[configuringInputs] = true;
+                try {
+                    return configure.apply(this, arguments);
+                } finally {
+                    this[configuringInputs] = false;
+                }
+            };
+        }
+
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const result = onNodeCreated?.apply(this, arguments);
+            if (nodeData.name === "GOATUniversalTextGenerator") {
+                const connectionsChanged = this.onConnectionsChange;
+                // Saved media slots also receive notifications during graph link realignment.
+                this.onConnectionsChange = function (type, slot) {
+                    if ((this[configuringInputs] || app.configuringGraph) && type === LiteGraph.INPUT
+                        && /^(images|videos|audios)\./.test(this.inputs[slot]?.name)) return;
+                    return connectionsChanged?.apply(this, arguments);
+                };
+            }
             for (const widget of this.widgets ?? []) {
                 if (widget.name === "prompt_idea") setupTextArea(this, widget, 240);
                 if (widget.name === "system_prompt") setupTextArea(this, widget, 160);

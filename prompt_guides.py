@@ -86,7 +86,7 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
         elif guide_name.startswith("MiniMax "):
             guide += "\n\nReference tag mapping: @imageN corresponds to <Picture N>, @videoN to <Video N>, and @audioN to <Audio N>."
         elif guide_name == "Qwen Image 2.1":
-            guide += "\n\nReference tag mapping: @imageN corresponds to <image_N>; for a single supplied image, use the input image as specified in the guide."
+            guide += "\n\nReference tag mapping: @imageN corresponds to <imageN>; for a single supplied image, use the input image as specified in the guide."
         elif guide_name == "FLUX.2 Klein 9B":
             guide += "\n\nReference tag mapping: @imageN corresponds to image N; for a single supplied image, use the input image as specified in the guide."
         elif guide_name == "Krea 2":
