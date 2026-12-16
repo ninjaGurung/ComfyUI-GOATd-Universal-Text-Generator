@@ -13,6 +13,7 @@ function askToken() {
     if (tokenPrompt) return tokenPrompt;
     tokenPrompt = new Promise((resolve) => {
         const dialog = document.createElement("dialog");
+        dialog.style.cssText = "position:fixed;inset:0;margin:auto;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto";
         const form = document.createElement("form");
         form.method = "dialog";
         const label = document.createElement("label");

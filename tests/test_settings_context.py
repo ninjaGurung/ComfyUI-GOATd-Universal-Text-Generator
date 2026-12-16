@@ -30,8 +30,13 @@ class SettingsContextTests(unittest.TestCase):
     def test_toggle_is_appended_and_does_not_enter_output_settings(self):
         ids = [item.id for item in Settings.define_schema().inputs]
         expected = [name for name in BASE_DEFAULTS if name not in namespace["PROMPT_INPUTS"]]
-        self.assertEqual(ids, expected + ["remember_context"])
+        self.assertEqual(ids, expected + ["remember_context", "unload_model"])
         self.assertNotIn("remember_context", self.settings(remember_context=True))
+
+    def test_unload_model_is_enabled_by_default_and_can_be_disabled(self):
+        for provider in ("LM Studio", "Ollama"):
+            self.assertIs(self.settings(provider=provider)["unload_model"], True)
+            self.assertIs(self.settings(provider=provider, unload_model=False)["unload_model"], False)
 
     def test_new_nodes_have_context_disabled(self):
         self.assertEqual(self.settings()["context_window"], 0)

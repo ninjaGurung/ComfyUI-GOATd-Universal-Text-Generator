@@ -6,7 +6,7 @@ let catalog = { guides: [], folders: [], formats: [".md", ".txt", ".text", ".doc
 let refreshRequest;
 let mutationQueue = Promise.resolve();
 let revision = 0;
-const families = ["MiniMax H3", "Seedance"];
+const families = ["MiniMax H3", "Seedance", "Ideogram 4.6"];
 const order = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base" });
 const menuText = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 
@@ -64,7 +64,7 @@ function editor(widget, state, target) {
     state.dialog?.close();
     const dialog = document.createElement("dialog");
     state.dialog = dialog;
-    dialog.style.cssText = "box-sizing:border-box;width:460px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
+    dialog.style.cssText = "position:fixed;inset:0;margin:auto;box-sizing:border-box;width:460px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
     const form = document.createElement("form");
     const title = document.createElement("h3");
     title.textContent = renaming ? `Rename ${target.kind}` : "Add a prompt guide";
@@ -176,7 +176,7 @@ function confirmDelete(state, target) {
     state.dialog?.close();
     const dialog = document.createElement("dialog");
     state.dialog = dialog;
-    dialog.style.cssText = "box-sizing:border-box;width:440px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
+    dialog.style.cssText = "position:fixed;inset:0;margin:auto;box-sizing:border-box;width:440px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
     const form = document.createElement("form");
     const title = document.createElement("h3");
     title.textContent = `Delete ${target.kind}?`;
@@ -479,7 +479,7 @@ export function setupGuideMenu(widget, node) {
                 content: `📁 ${family}`, has_submenu: true,
                 submenu: { options: state.builtins.filter((value) => value.startsWith(`${family} `))
                     .map((value) => leaf(value, value.slice(family.length).replace(/^ - /, "").trim())) },
-            }));
+            })).filter((folder) => folder.submenu.options.length);
             const customLeaf = (guide) => ({ ...leaf(guide.value, guide.name), label: guide.name,
                 guideActions: actions(widget, state, { kind: "guide", item: guide }) });
             for (const folder of [...catalog.folders].sort((a, b) => order(a.name, b.name))) {

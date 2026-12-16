@@ -20,13 +20,14 @@ function setup() {
     const document = { createElement: (tag) => new Element(tag) };
     let extension;
     const synced = [];
+    let scheduled;
     const source = readFileSync(new URL("../web/goat_text_generator.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
     const LiteGraph = { vueNodesMode: false, INPUT: 1 };
     const context = { document, Event, setTimeout, clearTimeout, LiteGraph,
         app: { registerExtension(value) { extension = value; } },
         ComfyWidgets: { STRING(node, name) { const widget = node.textWidget(name); node.widgets.push(widget); return { widget }; } },
         setupGuideMenu() {}, removeGuideMenu() {}, mountTagSuggestions(node, widget) { synced.push(widget.name); }, removeTagSuggestions() {},
-        getComputedStyle: () => ({ position: "static" }), requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+        getComputedStyle: () => ({ position: "static" }), requestAnimationFrame(callback) { scheduled = callback; return 1; }, cancelAnimationFrame() {},
     };
     vm.runInNewContext(source, context);
     class Node {
@@ -42,6 +43,8 @@ function setup() {
         computeSize() { return [560, this.widgets.reduce((sum, widget) => sum + (widget.computeSize?.(560)[1] ?? 24) + 4, 100)]; }
         setSize(size) { this.size = size; }
         setDirtyCanvas() {}
+        getInputLink(index) { return this.inputs[index]?.link; }
+        removeInput(index) { this.inputs.splice(index, 1); }
         onConnectionsChange(type, index, connected, link, input) {
             if (!input) return;
             this.notified.push(input.name);
@@ -57,7 +60,7 @@ function setup() {
     }
     extension.beforeRegisterNodeDef(Node, { name: "GOATUniversalTextGenerator" });
     const node = new Node(); node.onNodeCreated();
-    return { node, synced, LiteGraph, app: context.app, orderInputs: context.orderGeneratorInputs, widget: (name) => node.widgets.find((widget) => widget.name === name) };
+    return { node, synced, LiteGraph, app: context.app, orderInputs: context.orderGeneratorInputs, flushFrame: () => scheduled(), widget: (name) => node.widgets.find((widget) => widget.name === name) };
 }
 
 const pointer = (clientY, extra = {}) => ({ clientY, pointerId: 1, button: 0, preventDefault() {}, stopPropagation() {}, ...extra });
@@ -71,6 +74,7 @@ test("text panels mount before drawing and reserve their own headers and resize 
         assert.equal(area.element.children.length, 3);
         assert.equal(area.element.children[1].tagName, "TEXTAREA");
         assert.equal(area.element.children[1].style.resize, "none");
+        assert.equal(area.element.children[1].attributes["data-capture-wheel"], "true");
         assert.equal(area.computeSize(560)[1], height);
         assert.equal(area.options.getMinHeight(), height);
         assert.equal(area.options.getMaxHeight(), height);
@@ -128,6 +132,21 @@ test("connections, configure and re-add refresh reference tags without canvas dr
         refresh();
         assert.deepEqual(synced, ["prompt_idea", "system_prompt"]);
     }
+});
+
+test("loading a workflow drops unused legacy context sockets and keeps its references", () => {
+    const { node, flushFrame } = setup();
+    const image = { name: "images.image1", link: 1 };
+    const spare = { name: "images.image2" };
+    const settings = { name: "settings", link: 2 };
+    node.inputs = [
+        { name: "context_session", widget: { name: "context_session" } },
+        { name: "context_reset", widget: { name: "context_reset" } },
+        image, spare, settings,
+    ];
+    node.configure({ size: [600, 950] });
+    flushFrame();
+    assert.deepEqual(node.inputs, [image, spare, settings]);
 });
 
 test("classic DOM panels use the node width after switching renderers", () => {

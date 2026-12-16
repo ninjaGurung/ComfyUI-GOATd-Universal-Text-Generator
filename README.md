@@ -113,6 +113,7 @@ Media support depends on both provider and model. Video frame mode sends visuals
 | **api_key_env** | Default provider key variable, or a variable explicitly bound to this endpoint on the server. |
 | **base_url** | Provider default or custom endpoint. HTTPS is required except for loopback local servers. |
 | **thinking / reasoning_effort** | Reasoning mode and effort, where supported. Some models always reason. |
+| **Unload model** | On by default for LM Studio and Ollama. Releases the provider model after prompt generation. |
 | **seed / control after generate** | Request repeatable sampling; keep or change the seed after a run. `-1` leaves it unset/random. |
 | **json_output** | Default **false**. Enable to request and validate a JSON object. Requires model support. |
 | **Remember context / context_window** | Enable text memory at **8192 tokens**, or edit the limit. Disable for **0**; re-enabling restores the last custom limit. |
@@ -145,6 +146,7 @@ Guides help write prompts for a target image/video model; they do not load it or
 | --- | --- |
 | **MiniMax H3** | T2V / FL2V, Ref2V, Singularity, and Pika video prompts. MiniMax H3 Image has separate Image Edit and Text 2 Image guides. Both return a caption in plain-text mode and add the canvas ratio in JSON mode. |
 | **Seedance 2.0 / 2.5**, **Wan 3.0** | Scene, action, camera, reference, and sound instructions. |
+| **Ideogram 4.6** | Separate T2I and Image Edit guides for Ideogram 4.6 Dev. Plain text by default. Enable JSON output for native generation or edit captions. |
 | **Fibo 2** | Dev generation/editing and Edit Turbo editing. Plain language by default; VGL JSON when json_output is enabled. |
 | **MOSS Image** | Still-image captions, exact visible text, layout JSON, and edit instructions beginning with “Change only”. |
 | **Qwen Image 2.1**, **FLUX.2 Klein 9B**, **Krea 2** | Image prompts with composition, appearance, and reference roles. |
@@ -154,7 +156,11 @@ State reference roles explicitly, including first/last frames when needed. For F
 
 For MiniMax H3 Image Edit, connect the source images and put any explicit canvas ratio in the Prompt Idea. With JSON output enabled, Image Edit returns `expanded_caption` and `target_aspect_ratio`. Text 2 Image returns `expanded_caption` and `aspect_ratio`, using the ten ratios in the supplied Text 2 Image schema.
 
-To match the supplied Text 2 Image sampling values where supported, set **Thinking** to enabled, **Max output tokens** to 4096, **Temperature** to 1.0, **Top P** to 0.95, **Top K** to 20, **Min P** to 0.0, **Presence penalty** to 0.0, and **Repetition penalty** to 1.0. GOAT uses its provider-specific thinking controls and supports reasoning effort up to `high`. The attachment's `xhigh` and `preserve_thinking` settings are provider-specific.
+For Ideogram 4.6 Image Edit, connect the base image first and pass the same ordered images to the Ideogram workflow. To use the generated caption verbatim in the native ComfyUI templates, turn off the downstream Ideogram 4.6 Magic Prompt rewrite.
+
+Ideogram 4.6 guide sources include the [Magic Prompt LoRA](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/tree/main/magic_prompt_lora), [Dev caption schemas](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md), [JSON Prompting](https://docs.ideogram.ai/prompting/json-prompting), [Prompt Structure](https://docs.ideogram.ai/prompting/prompt-structure), and [r/StableDiffusion editing examples](https://www.reddit.com/r/StableDiffusion/comments/1yh6ok1/ideogram_46_can_be_great_at_editing/).
+
+To match the supplied Text 2 Image sampling values where supported, set **Thinking** to enabled, **Max output tokens** to 4096, **Temperature** to 1.0, **Top P** to 0.95, **Top K** to 20, **Min P** to 0.0, **Presence penalty** to 0.0, and **Repetition penalty** to 1.0. Set **Reasoning effort** to `xhigh` when the provider and model support extra-high effort. LM Studio uses the model's advertised reasoning options. Groq and Cerebras models capped at `high` use `high`. The attachment's `preserve_thinking` setting is provider-specific.
 
 Choose **+ Add a prompt guide** in the guide dropdown to import Markdown, UTF-8/UTF-16 text, DOCX, or a PDF with selectable text. Name the guide and choose no folder, an existing custom folder, or **+ New folder…**. Pencil and trash buttons beside custom guides and folders let you rename or delete them; bundled entries have no edit controls. Deletion asks for confirmation. Deleting a folder keeps its guides in the main list; deleting a guide resets open nodes using it to **None**. Imports are saved as text with a catalog in `prompt_guides/custom/` and appear immediately, including after restarting. Renames preserve saved workflow selections. Copy this directory when moving custom guides to another installation.
 
@@ -197,9 +203,24 @@ These checks protect `/goat/` routes; they do not authenticate ComfyUI's queue, 
 
 Load a compatible chat/vision model and start the local server. Select **LM Studio**, keep the default address unless you changed it, then refresh and choose the model. This preset uses `/api/v1/chat`; older servers can use **OpenAI-compatible** with `http://127.0.0.1:1234/v1`.
 
+Set **Thinking** and **Reasoning effort** to **auto** to use the model's default. With **Thinking** enabled, GOAT checks the selected model's advertised reasoning options. A model with on/off controls uses `on` when you select an effort level. A model that supports your requested level receives that level.
+
+LM Studio applies supported sampling overrides such as temperature, top-p, top-k, min-p, and repeat penalty per request. Use `-1` on these settings to leave them to LM Studio. Configure model-loading options such as GPU offload in LM Studio. The `parameters_sent` field in the **info** output shows what GOAT sent.
+
+| LM Studio model ID | Verification |
+| --- | --- |
+| `qwen2.5-vl-3b-instruct-abliterated` | Generated a prompt in LM Studio and verified that **Unload model** released the loaded instance. Also verified the workflow with **VRAM-Cleanup** before GOAT. |
+| `qwen4-35b-a3b-abliterated-ud` | LM Studio reported `off` and `on` with `on` as the default. GOAT's effort fallback was verified with this live metadata and a mock chat endpoint. |
+
 ### Ollama
 
 Download a model with `ollama pull MODEL_NAME`, replacing `MODEL_NAME` with your chosen model. Start Ollama (`ollama serve` if needed), select **Ollama**, and refresh models. Use a vision model for image references.
+
+### Sharing VRAM with LM Studio or Ollama
+
+**Unload model** is enabled by default and appears when **LM Studio** or **Ollama** is selected. GOAT asks the selected provider to release the model after prompt generation and any conversation summaries. Turning it off can leave the model in VRAM and cause out-of-memory (OOM) errors in later nodes.
+
+To free ComfyUI's VRAM first, wire the settings output through **VRAM-Cleanup** to the generator's settings input. Enable **offload_model** and **offload_cache**. A wired dependency makes cleanup run before generation. If GOAT consumes images produced by ComfyUI, pass the last upstream image through the cleanup node on its way into GOAT so the image model has finished first.
 
 ### OpenCode
 

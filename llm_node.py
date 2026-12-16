@@ -2,8 +2,10 @@
 # GitHub: https://github.com/ninjaGurung
 
 import json
+import logging
 import os
 from collections import OrderedDict
+from functools import partial
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
@@ -15,10 +17,12 @@ from comfy_api.latest import io, ui
 
 from .media import add_media
 from .local import generate_local
-from .prompt_guides import combine_system_prompt, get_guide_options, validate_guide_json
+from .prompt_guides import combine_system_prompt, get_guide_options, validate_guide_json, validate_ideogram_plain_text
 from .stop_sequences import parse_stop_sequences
 from .security import is_loopback, session_keys
 
+
+REASONING_EFFORTS = ("auto", "low", "medium", "high", "xhigh")
 
 PROVIDERS = {
     "OpenRouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
@@ -218,7 +222,57 @@ def _resolve_key(provider, endpoint, api_key="", api_key_env=""):
     return key
 
 
+def _lm_studio_reasoning(endpoint, model, requested, request_options):
+    options = {**request_options, "timeout": min(15, request_options["timeout"])}
+    try:
+        with requests.get(endpoint.removesuffix("/chat") + "/models", **options) as response:
+            if response.status_code != 200:
+                return requested
+            catalog = response.json()
+    except requests.exceptions.RequestException:
+        return requested
+
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, list):
+        return requested
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        instances = entry.get("loaded_instances")
+        if entry.get("key") != model and not (
+            isinstance(instances, list) and any(isinstance(instance, dict) and instance.get("id") == model for instance in instances)
+        ):
+            continue
+        capabilities = entry.get("capabilities")
+        reasoning = capabilities.get("reasoning") if isinstance(capabilities, dict) else None
+        allowed = reasoning.get("allowed_options") if isinstance(reasoning, dict) else None
+        if not isinstance(allowed, list) or requested in allowed:
+            return requested
+        default = reasoning.get("default")
+        if "on" in allowed:
+            return "on"
+        if default in ("low", "medium", "high") and default in allowed:
+            return default
+        return next((level for level in ("medium", "low", "high") if level in allowed), requested)
+    return requested
+
+
+def _unload_model(provider, endpoint, payload, request_options):
+    try:
+        with requests.post(endpoint, json=payload, **request_options) as response:
+            if not 200 <= response.status_code < 300:
+                logging.warning("GOAT could not unload the %s model (HTTP %s). Check the provider server.", provider, response.status_code)
+    except requests.exceptions.RequestException:
+        logging.warning("GOAT could not reach %s to unload the model. Check the provider server.", provider)
+
+
 def _payload(provider, model, prompt_idea, system_prompt, thinking, reasoning_effort, max_output_tokens, context_window, temperature, top_p, top_k, min_p, repetition_penalty, frequency_penalty, presence_penalty, seed, stop_sequences):
+    if reasoning_effort == "xhigh" and (
+        provider == "LM Studio"
+        or (provider == "Groq" and model != "meta-models/muse-spark-open")
+        or (provider == "Cerebras" and model != "inkling-2-small")
+    ):
+        reasoning_effort = "high"
     sampling = {}
     if temperature >= 0:
         sampling["temperature"] = temperature
@@ -280,6 +334,8 @@ def _payload(provider, model, prompt_idea, system_prompt, thinking, reasoning_ef
                         body["reasoning_effort"] = "medium" if reasoning_effort == "auto" else reasoning_effort
                     else:
                         body["reasoning_effort"] = "default"
+                elif model == "meta-models/muse-spark-open" and thinking == "enabled" and reasoning_effort != "auto":
+                    body["reasoning_effort"] = reasoning_effort
             elif provider == "Cerebras" and model == "gpt-oss-120b":
                 body["reasoning_effort"] = "low" if thinking == "disabled" else ("medium" if reasoning_effort == "auto" else reasoning_effort)
                 if thinking == "disabled":
@@ -365,7 +421,7 @@ class UniversalLLM(io.ComfyNode):
                 io.String.Input("api_key_env", optional=True, default="", tooltip="Provider's default key variable, or a name bound to this endpoint through server-side GOAT_API_KEY_BINDINGS. Arbitrary environment lookup is blocked."),
                 io.String.Input("base_url", optional=True, default="", tooltip="Blank uses the provider default. Remote endpoints require HTTPS. Local LM Studio, Ollama, and compatible servers may use loopback HTTP. Include the API prefix for custom compatible endpoints."),
                 io.Combo.Input("thinking", optional=True, options=["auto", "enabled", "disabled"], default="auto", tooltip="Auto uses the model default. Requires model support. Cerebras GPT-OSS disabled uses low effort with hidden reasoning; it cannot turn reasoning off. Groq GPT-OSS always reasons: use auto/enabled, never disabled. Groq Qwen3 supports disabled; unsupported models omit thinking controls. OpenCode uses model-default thinking."),
-                io.Combo.Input("reasoning_effort", optional=True, options=["auto", "low", "medium", "high"], default="auto", tooltip="Used when thinking is enabled. Groq low/medium/high apply to GPT-OSS 20B/120B and Qwen3.8 27B; other Qwen3 models use their default effort."),
+                io.Combo.Input("reasoning_effort", optional=True, options=list(REASONING_EFFORTS), default="auto", tooltip="Used when thinking is enabled. Extra high (xhigh) requires provider and model support. LM Studio uses the model's advertised reasoning controls. Supported Groq and Cerebras models capped at high use high."),
                 io.Int.Input("max_output_tokens", optional=True, default=1024, min=1, max=2147483647, tooltip="Generation budget. Reasoning may consume part of this budget."),
                 io.Int.Input("context_window", optional=True, default=0, min=0, max=2147483647, tooltip="0 generates without conversation memory. Positive values enable bounded text history in the GOAT'd generator. Token usage is estimated; media and model tokenization may differ. LM Studio/Ollama also receive this context limit."),
                 io.Float.Input("temperature", optional=True, default=0.7, min=-1.0, max=2.0, step=0.05, tooltip="Higher is more varied; 0 is focused. -1 uses the provider default."),
@@ -404,10 +460,10 @@ class UniversalLLM(io.ComfyNode):
         return io.NodeOutput(text, ui=ui.PreviewText(text))
 
     @classmethod
-    def generate(cls, provider, model, prompt_idea, system_prompt, api_key="", api_key_env="", base_url="", thinking="auto", reasoning_effort="auto", max_output_tokens=1024, context_window=0, temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=-1, stop_sequences="", timeout_seconds=120, force_regenerate=False, video_mode="auto", video_frame_count=0, images=None, videos=None, audios=None, clip=None, history=None, json_output=False, _metadata=None):
+    def generate(cls, provider, model, prompt_idea, system_prompt, api_key="", api_key_env="", base_url="", thinking="auto", reasoning_effort="auto", max_output_tokens=1024, context_window=0, temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=-1, stop_sequences="", timeout_seconds=120, force_regenerate=False, video_mode="auto", video_frame_count=0, images=None, videos=None, audios=None, clip=None, history=None, json_output=False, _metadata=None, _model_unloads=None):
         if provider not in PROVIDERS and provider != "ComfyUI Local":
             raise ValueError("Choose a supported LLM provider.")
-        if thinking not in ("auto", "enabled", "disabled") or reasoning_effort not in ("auto", "low", "medium", "high"):
+        if thinking not in ("auto", "enabled", "disabled") or reasoning_effort not in REASONING_EFFORTS:
             raise ValueError("Choose a supported thinking mode and reasoning effort.")
         if _metadata is not None:
             _metadata.update(endpoint=None, parameters_sent=None, provider_usage=None, finish_reason=None)
@@ -433,6 +489,10 @@ class UniversalLLM(io.ComfyNode):
                 body["format"] = "json"
             elif provider != "LM Studio":
                 body["response_format"] = {"type": "json_object"}
+        # Explicit auth prevents Requests from replacing these headers with .netrc credentials.
+        request_options = dict(headers=headers, timeout=timeout_seconds, allow_redirects=False, auth=lambda request: request, proxies={"http": "", "https": ""} if is_loopback(urlsplit(endpoint).hostname) else None)
+        if provider == "LM Studio" and thinking == "enabled":
+            body["reasoning"] = _lm_studio_reasoning(endpoint, body["model"], body["reasoning"], request_options)
         if _metadata is not None:
             parameter_names = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "repeat_penalty", "frequency_penalty", "presence_penalty", "seed", "max_tokens", "max_completion_tokens", "max_output_tokens", "context_length", "reasoning_effort", "reasoning_format", "reasoning", "include_reasoning", "think", "format", "response_format")
             parameters = {name: body[name] for name in parameter_names if name in body}
@@ -450,8 +510,7 @@ class UniversalLLM(io.ComfyNode):
             else:
                 body["messages"][-1:-1] = history
         try:
-            # Explicit auth prevents Requests from replacing these headers with .netrc credentials.
-            response = requests.post(endpoint, headers=headers, json=body, timeout=timeout_seconds, allow_redirects=False, auth=lambda request: request, proxies={"http": "", "https": ""} if is_loopback(urlsplit(endpoint).hostname) else None)
+            response = requests.post(endpoint, json=body, **request_options)
         except requests.exceptions.Timeout:
             raise RuntimeError("LLM request timed out. Increase timeout_seconds or check the server.") from None
         except requests.exceptions.RequestException:
@@ -487,6 +546,17 @@ class UniversalLLM(io.ComfyNode):
         if isinstance(result, dict) and "error" in result:
             detail = _error_detail(result, key)
             raise RuntimeError(f"LLM server reported an error. {detail or 'Check the model, credentials, and settings.'}")
+        if _model_unloads is not None and isinstance(result, dict):
+            if provider == "LM Studio":
+                instance = result.get("model_instance_id")
+                if isinstance(instance, str) and instance:
+                    _model_unloads[instance] = partial(
+                        _unload_model, provider, endpoint.removesuffix("/chat") + "/models/unload", {"instance_id": instance}, request_options)
+                else:
+                    logging.warning("GOAT could not unload the LM Studio model. The chat response had no model_instance_id.")
+            elif provider == "Ollama":
+                _model_unloads[body["model"]] = partial(
+                    _unload_model, provider, endpoint.removesuffix("/chat") + "/generate", {"model": body["model"], "keep_alive": 0}, request_options)
         text = _answer(provider, result)
         if json_output:
             text = _validate_json(text)
@@ -511,6 +581,7 @@ class GOATTextGeneratorSettings(io.ComfyNode):
             if field.id in defaults:
                 field.default = defaults[field.id]
         fields.append(io.Boolean.Input("remember_context", display_name="Remember context", optional=True, default=False, tooltip="Remember previous text generations. Enabling starts at 8192 tokens; context_window remains editable. Disabling uses 0 and clears history on the next generation."))
+        fields.append(io.Boolean.Input("unload_model", display_name="Unload model", optional=True, default=True, socketless=True, tooltip="Unloads the LM Studio or Ollama model after prompt generation. Turning this off can leave the model in VRAM and cause out-of-memory (OOM) errors in later nodes."))
         return io.Schema(
             node_id="GOATTextGeneratorSettings",
             display_name="GOAT'd Text Generator Settings 🐐",
@@ -583,8 +654,8 @@ class GOATUniversalTextGenerator(io.ComfyNode):
                 fields["audios"],
                 fields["clip"],
                 TEXT_SETTINGS.Input("settings"),
-                io.String.Input("context_session", optional=True, default="", dynamic_prompts=False),
-                io.Int.Input("context_reset", optional=True, default=0, min=0, max=2147483647),
+                io.String.Input("context_session", optional=True, default="", dynamic_prompts=False, socketless=True),
+                io.Int.Input("context_reset", optional=True, default=0, min=0, max=2147483647, socketless=True),
             ],
             outputs=[io.String.Output("text", display_name="text"), io.String.Output("info", display_name="info")],
         )
@@ -599,11 +670,11 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             raise ValueError("Connect GOAT'd Text Generator Settings 🐐 to settings.")
         fields = [field for field in GOATTextGeneratorSettings.define_schema().inputs if field.id != "remember_context"]
         settings_fields = {field.id for field in fields}
-        if set(settings) != settings_fields:
+        if settings_fields - settings.keys() - {"unload_model"} or settings.keys() - settings_fields:
             raise ValueError("Reconnect Text Generator Settings; its settings data is incomplete or incompatible.")
         for field in fields:
-            value = settings[field.id]
             default = field.default
+            value = settings.get(field.id, default)
             if isinstance(default, bool):
                 valid = isinstance(value, bool)
             elif isinstance(default, int):
@@ -614,9 +685,12 @@ class GOATUniversalTextGenerator(io.ComfyNode):
                 valid = isinstance(value, str)
             if not valid:
                 raise ValueError(f"Settings value {field.id} has an invalid type. Reconnect Text Generator Settings.")
+        settings = dict(settings)
+        provider = settings["provider"]
+        model_unloads = {} if settings.pop("unload_model", True) and provider in ("LM Studio", "Ollama") else None
         reference_names = tuple(name for group in (images, videos, audios) for name, value in (group or {}).items() if value is not None)
         guide_inputs = {}
-        if prompt_guide == "MiniMax H3 - Image Edit":
+        if prompt_guide in ("MiniMax H3 - Image Edit", "Ideogram 4.6 - Image Edit"):
             guide_inputs["image_shapes"] = {name: image.shape[:3] for name, image in (images or {}).items() if image is not None and image.ndim == 4}
         json_output = settings.get("json_output", False)
         system = combine_system_prompt(system_prompt, prompt_guide, reference_names=reference_names, json_output=json_output, **guide_inputs)
@@ -637,36 +711,43 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             summary_settings = {**settings, "max_output_tokens": tokens, "json_output": False, "stop_sequences": ""}
             summary_info["requests"] += 1
             try:
-                answer, = UniversalLLM.generate(**summary_settings, prompt_idea=transcript, system_prompt=instructions, clip=clip)
+                answer, = UniversalLLM.generate(**summary_settings, prompt_idea=transcript, system_prompt=instructions, clip=clip, _model_unloads=model_unloads)
             except (RuntimeError, ValueError):
                 summary_info["status"] = "failed"
                 return ""
             summary_info["status"] = "summarized" if _context_tokens(answer) <= tokens else "summary_too_large"
             return answer if summary_info["status"] == "summarized" else ""
 
-        history = []
-        if context_session:
-            if limit:
-                history = _CONTEXT_MEMORY.history(context_session, identity, context_reset, limit, system, prompt_idea, summarize)
-            else:
-                _CONTEXT_MEMORY.discard(context_session)
-        metadata = {}
-        started = monotonic()
-        text, = UniversalLLM.generate(
-            **settings,
-            prompt_idea=prompt_idea,
-            system_prompt=system,
-            clip=clip, images=images, videos=videos, audios=audios,
-            history=history,
-            _metadata=metadata,
-        )
-        if json_output:
-            validate_guide_json(prompt_guide, text)
-        elapsed = monotonic() - started
-        used = _context_tokens(system + prompt_idea + text)
-        if limit and context_session:
-            used = _CONTEXT_MEMORY.remember(context_session, identity, context_reset, history, limit, system, prompt_idea, text, summarize)
-        provider = settings["provider"]
+        try:
+            history = []
+            if context_session:
+                if limit:
+                    history = _CONTEXT_MEMORY.history(context_session, identity, context_reset, limit, system, prompt_idea, summarize)
+                else:
+                    _CONTEXT_MEMORY.discard(context_session)
+            metadata = {}
+            started = monotonic()
+            text, = UniversalLLM.generate(
+                **settings,
+                prompt_idea=prompt_idea,
+                system_prompt=system,
+                clip=clip, images=images, videos=videos, audios=audios,
+                history=history,
+                _metadata=metadata,
+                _model_unloads=model_unloads,
+            )
+            if json_output:
+                validate_guide_json(prompt_guide, text)
+            elif prompt_guide.startswith("Ideogram 4.6 - "):
+                validate_ideogram_plain_text(text)
+            elapsed = monotonic() - started
+            used = _context_tokens(system + prompt_idea + text)
+            if limit and context_session:
+                used = _CONTEXT_MEMORY.remember(context_session, identity, context_reset, history, limit, system, prompt_idea, text, summarize)
+        finally:
+            if model_unloads:
+                for unload in model_unloads.values():
+                    unload()
         seed = settings.get("seed", -1)
         info = {
             "provider": provider,

@@ -52,6 +52,13 @@ class UniversalLLMTests(unittest.TestCase):
         self.post_patch = patch.object(node_module.requests, "post")
         self.post = self.post_patch.start()
         self.addCleanup(self.post_patch.stop)
+        self.get_patch = patch.object(node_module.requests, "get")
+        self.get = self.get_patch.start()
+        self.addCleanup(self.get_patch.stop)
+        catalog = Mock(status_code=404)
+        catalog.__enter__ = Mock(return_value=catalog)
+        catalog.__exit__ = Mock(return_value=False)
+        self.get.return_value = catalog
         self.response = Mock(status_code=200)
         self.response.__enter__ = Mock(return_value=self.response)
         self.response.__exit__ = Mock(return_value=False)
@@ -83,6 +90,108 @@ class UniversalLLMTests(unittest.TestCase):
         self.assertEqual(self.node.generate(**inputs), ("A cinematic cabin.",))
         self.assertEqual(schema["required"]["prompt_idea"][0], "STRING")
         self.assertEqual(schema["required"]["system_prompt"][0], "STRING")
+
+    def test_extra_high_reasoning_effort(self):
+        for node in (UniversalLLM, Settings):
+            effort = next(field for field in node.define_schema().inputs if field.id == "reasoning_effort")
+            self.assertIn("xhigh", effort.options)
+
+        for provider, model, field, expected in (
+            ("OpenRouter", "test/model", "reasoning", {"enabled": True, "effort": "xhigh"}),
+            ("OpenAI-compatible", "test/model", "reasoning_effort", "xhigh"),
+            ("Cerebras", "inkling-2-small", "reasoning_effort", "xhigh"),
+            ("Cerebras", "gpt-oss-120b", "reasoning_effort", "high"),
+            ("Groq", "meta-models/muse-spark-open", "reasoning_effort", "xhigh"),
+            ("Groq", "openai/gpt-oss-120b", "reasoning_effort", "high"),
+            ("LM Studio", "test/model", "reasoning", "high"),
+        ):
+            with self.subTest(provider=provider, model=model):
+                if provider == "LM Studio":
+                    self.response.json.return_value = {"output": [{"type": "message", "content": "A cinematic cabin."}]}
+                self.generate(provider, model=model, thinking="enabled", reasoning_effort="xhigh")
+                self.assertEqual(self.body()[field], expected)
+
+    def test_lm_studio_reasoning_uses_the_models_advertised_options(self):
+        for choices, default, effort, expected in (
+            (["off", "on"], "on", "high", "on"),
+            (["off", "on"], "on", "low", "on"),
+            (["off", "on"], "on", "xhigh", "on"),
+            (["off", "low", "medium", "high"], "medium", "high", "high"),
+            (["off", "low", "medium", "high"], "medium", "auto", "medium"),
+            (["off", "low"], "off", "high", "low"),
+        ):
+            with self.subTest(choices=choices, effort=effort):
+                self.get.reset_mock()
+                self.get.return_value.status_code = 200
+                self.get.return_value.json.return_value = {"models": [
+                    {"key": "other-model", "capabilities": {"reasoning": {"allowed_options": ["on"]}}},
+                    {"key": "test/model", "loaded_instances": [{"id": "custom-instance"}],
+                     "capabilities": {"reasoning": {"allowed_options": choices, "default": default}}},
+                ]}
+                self.response.json.return_value = {"output": [{"type": "message", "content": "A cabin"}]}
+                metadata = {}
+                self.generate("LM Studio", model="custom-instance", api_key="local-credential",
+                              thinking="enabled", reasoning_effort=effort, temperature=0.35, _metadata=metadata)
+                self.assertEqual(self.body()["reasoning"], expected)
+                self.assertEqual(metadata["parameters_sent"]["reasoning"], expected)
+                self.assertEqual(self.body()["temperature"], 0.35)
+                self.get.assert_called_once()
+                self.assertEqual(self.get.call_args.args[0], "http://127.0.0.1:1234/api/v1/models")
+                self.assertEqual(self.get.call_args.kwargs["headers"]["Authorization"], "Bearer local-credential")
+                self.assertEqual(self.get.call_args.kwargs["proxies"], {"http": "", "https": ""})
+                self.assertFalse(self.get.call_args.kwargs["allow_redirects"])
+
+    def test_lm_studio_automatic_thinking_uses_model_defaults(self):
+        self.response.json.return_value = {"output": [{"type": "message", "content": "A cabin"}]}
+        self.generate("LM Studio", thinking="auto", reasoning_effort="high", temperature=-1)
+        self.get.assert_not_called()
+        self.assertNotIn("reasoning", self.body())
+        self.assertNotIn("temperature", self.body())
+
+    def test_local_servers_unload_only_the_used_model_after_generation(self):
+        for provider, chat, unload, answer, payload in (
+            ("LM Studio", "/api/v1/chat", "/api/v1/models/unload",
+             {"model_instance_id": "loaded-instance", "output": [{"type": "message", "content": "A cabin"}]},
+             {"instance_id": "loaded-instance"}),
+            ("Ollama", "/api/chat", "/api/generate", {"message": {"content": "A cabin"}},
+             {"model": "selected-model", "keep_alive": 0}),
+        ):
+            for unload_enabled in (True, False, None):
+                with self.subTest(provider=provider, unload_model=unload_enabled):
+                    self.post.reset_mock()
+                    self.response.json.return_value = answer
+                    settings = Settings.execute(provider=provider, model="selected-model",
+                                                base_url="http://127.0.0.1:19111/local", api_key="test-secret")[0]
+                    if unload_enabled is None:
+                        del settings["unload_model"]
+                    else:
+                        settings["unload_model"] = unload_enabled
+                    result = Generator.execute("A cabin", "", "None", settings)
+                    self.assertEqual(result.result[0], "A cabin")
+                    prefix = "http://127.0.0.1:19111/local"
+                    calls = self.post.call_args_list
+                    expected = [prefix + chat] + ([prefix + unload] if unload_enabled is not False else [])
+                    self.assertEqual([call.args[0] for call in calls], expected)
+                    if unload_enabled is not False:
+                        self.assertEqual(calls[-1].kwargs["json"], payload)
+                        self.assertEqual(calls[-1].kwargs["headers"]["Authorization"], "Bearer test-secret")
+                        self.assertEqual(calls[-1].kwargs["proxies"], {"http": "", "https": ""})
+                        self.assertFalse(calls[-1].kwargs["allow_redirects"])
+
+    def test_unload_waits_for_context_summaries(self):
+        settings = Settings.execute(provider="Ollama", model="local", context_window=8192)[0]
+        self.response.json.return_value = {"message": {"content": "A cabin"}}
+        with patch.object(node_module, "_CONTEXT_MEMORY") as memory:
+            memory.history.return_value = []
+            def remember(*args):
+                summarize = args[-1]
+                self.assertEqual(summarize([{"role": "user", "content": "a cabin"}], 128), "A cabin")
+                return 20
+            memory.remember.side_effect = remember
+            memory.turn_count.return_value = 1
+            Generator.execute("A cabin", "", "None", settings, context_session="session")
+        self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in self.post.call_args_list],
+                         ["chat", "chat", "generate"])
 
     def test_openrouter_payload_and_output(self):
         self.assertEqual(self.generate(thinking="enabled", reasoning_effort="high", context_window=8192, top_k=40, min_p=0.05, repetition_penalty=1.1), ("A cinematic cabin.",))

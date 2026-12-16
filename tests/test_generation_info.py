@@ -22,7 +22,7 @@ for class_name, method_name in (("UniversalLLM", "generate"), ("GOATUniversalTex
 
 class GenerationInfoTests(unittest.TestCase):
     def setUp(self):
-        self.settings = dict(provider="OpenAI-compatible", model="test/model", base_url="", api_key="private-api-key", api_key_env="PRIVATE_KEY_ENV", context_window=0, max_output_tokens=1024, thinking="disabled", reasoning_effort="auto", temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=42, json_output=False)
+        self.settings = dict(provider="OpenAI-compatible", model="test/model", base_url="", api_key="private-api-key", api_key_env="PRIVATE_KEY_ENV", context_window=0, max_output_tokens=1024, thinking="disabled", reasoning_effort="auto", temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=42, json_output=False, unload_model=False)
         fields = [SimpleNamespace(id=key, default=value) for key, value in self.settings.items()]
         namespace["GOATTextGeneratorSettings"] = SimpleNamespace(define_schema=lambda: SimpleNamespace(inputs=fields))
         namespace["combine_system_prompt"] = lambda system, guide, reference_names, **kwargs: system
@@ -79,6 +79,48 @@ class GenerationInfoTests(unittest.TestCase):
                 self.assertIn("@image2 corresponds to <Picture 1>, aspect ratio 7:5.", system)
                 self.assertEqual('"target_aspect_ratio"' in system, enabled)
                 self.assertEqual("response_format" in body, enabled)
+
+    def test_ideogram_guides_use_the_native_json_example_only_when_enabled(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        namespace["validate_guide_json"] = guides.validate_guide_json
+        namespace["validate_ideogram_plain_text"] = guides.validate_ideogram_plain_text
+        images = {
+            "image10": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
+            "image2": SimpleNamespace(ndim=4, shape=(2, 5, 7, 3)),
+        }
+        for suffix, keys in (
+            ("T2I", ["high_level_description", "style_description", "compositional_deconstruction"]),
+            ("Image Edit", ["instruction_caption"]),
+        ):
+            with self.subTest(guide=suffix):
+                guide = f"Ideogram 4.6 - {suffix}"
+                self.assertIn(guide, guides.get_guide_options())
+                structured = guides.combine_system_prompt("", guide, json_output=True)
+                example = structured.split("```json\n", 1)[1].split("\n```", 1)[0]
+                self.assertEqual(list(json.loads(example)), keys)
+                for enabled in (False, True):
+                    self.settings["json_output"] = enabled
+                    answer = example if enabled else 'Render the sign with the words "SPRING MENU".'
+                    self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                    result = self.execute(prompt_guide=guide, images=images)
+                    body = self.post.call_args.kwargs["json"]
+                    system = body["messages"][0]["content"]
+                    self.assertEqual(result.result[0], answer)
+                    self.assertEqual("response_format" in body, enabled)
+                    self.assertEqual("## JSON output" in system, enabled)
+                    for key in keys:
+                        self.assertEqual(key in system, enabled)
+                    if suffix == "Image Edit":
+                        self.assertIn("@image2 image 1/2 corresponds to image 1.", system)
+                        self.assertIn("@image2 image 2/2 corresponds to image 2.", system)
+                        self.assertIn("@image10 corresponds to image 3.", system)
+                    else:
+                        self.assertNotIn("@image2", system)
+                self.settings["json_output"] = False
+                for unexpected in (example, f"```json\n{example}\n```"):
+                    self.response.json.return_value = {"choices": [{"message": {"content": unexpected}}]}
+                    with self.assertRaisesRegex(RuntimeError, "JSON output was disabled"):
+                        self.execute(prompt_guide=guide, images=images)
 
     def test_info_contains_no_credentials_session_or_prompt_contents(self):
         output = self.execute(images={"image1": object(), "image2": None}, videos={"video1": object()})

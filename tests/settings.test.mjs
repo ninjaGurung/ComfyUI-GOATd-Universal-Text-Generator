@@ -29,7 +29,7 @@ function setup(fetchApi = async () => ({ ok: true, json: async () => ({ models: 
     vm.runInNewContext(source, context);
     class Node {
         constructor() {
-            this.widgets = Object.entries({ provider: "OpenRouter", model: "custom", api_key: "secret-key", api_key_env: "SECRET_ENV", base_url: "", thinking: "auto", reasoning_effort: "auto", seed: 1, control_after_generate: "fixed", json_output: false, context_window: 0, temperature: 0.7, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1, frequency_penalty: 0, presence_penalty: 0, max_output_tokens: 1024, timeout_seconds: 120, stop_sequences: "", force_regenerate: false, video_mode: "auto", video_frame_count: 0, remember_context: false })
+            this.widgets = Object.entries({ provider: "OpenRouter", model: "custom", api_key: "secret-key", api_key_env: "SECRET_ENV", base_url: "", thinking: "auto", reasoning_effort: "auto", seed: 1, control_after_generate: "fixed", json_output: false, context_window: 0, temperature: 0.7, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1, frequency_penalty: 0, presence_penalty: 0, max_output_tokens: 1024, timeout_seconds: 120, stop_sequences: "", force_regenerate: false, video_mode: "auto", video_frame_count: 0, remember_context: false, unload_model: true })
                 .map(([name, value]) => ({ name, value, type: "string", computeSize: () => [300, 20], draw: nativeModel && name === "model" ? undefined : () => {}, drawWidget: nativeModel === true ? () => {} : undefined }));
             this.size = [300, 300];
         }
@@ -48,6 +48,34 @@ function setup(fetchApi = async () => ({ ok: true, json: async () => ({ models: 
     node.onNodeCreated();
     return { node, original, document, refreshed, widget: (name) => node.widgets.find((widget) => widget.name === name) };
 }
+
+test("Unload model is visible only for LM Studio and Ollama and retains each provider's choice", () => {
+    const { node, widget } = setup();
+    const unload = widget("unload_model");
+    const changeProvider = (value) => {
+        const provider = widget("provider");
+        provider.value = value;
+        provider.callback();
+    };
+    assert.equal(unload.hidden, true);
+    node.widgets.at(-1).callback();
+    assert.equal(unload.hidden, true);
+    changeProvider("LM Studio");
+    assert.equal(unload.hidden, false);
+    assert.equal(unload.value, true);
+    unload.value = false;
+    changeProvider("Ollama");
+    assert.equal(unload.hidden, false);
+    assert.equal(unload.value, true);
+    changeProvider("OpenRouter");
+    assert.equal(unload.hidden, true);
+    changeProvider("LM Studio");
+    assert.equal(unload.hidden, false);
+    assert.equal(unload.value, false);
+    widget("provider").value = "ComfyUI Local";
+    node.onConfigure();
+    assert.equal(unload.hidden, true);
+});
 
 test("Nodes 2.0 model widgets keep the searchable model editor", () => {
     const { node, widget, document } = setup(undefined, true);

@@ -12,14 +12,14 @@ const defaults = {
     OpenCode: "https://opencode.ai/inference/openai/v1",
     "ComfyUI Local": "",
 };
-const primary = new Set(["provider", "model", "api_key", "thinking", "reasoning_effort", "seed", "control_after_generate", "json_output", "remember_context"]);
+const primary = new Set(["provider", "model", "api_key", "thinking", "reasoning_effort", "seed", "control_after_generate", "json_output", "remember_context", "unload_model"]);
 const generationDefaults = {
     model: "",
     temperature: -1, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1,
     frequency_penalty: 0, presence_penalty: 0, max_output_tokens: 1024,
     context_window: 0, remember_context: false, timeout_seconds: 120, stop_sequences: "",
     force_regenerate: false, video_mode: "auto", video_frame_count: 0,
-    thinking: "auto", reasoning_effort: "auto",
+    thinking: "auto", reasoning_effort: "auto", unload_model: true,
 };
 const localDefaults = {
     temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, repetition_penalty: 1, presence_penalty: 1.5,
@@ -50,7 +50,7 @@ function editValue(node, widget, secret) {
     const state = node[stateKey];
     state.dialog?.close();
     const dialog = document.createElement("dialog");
-    dialog.style.cssText = "max-width:calc(100vw - 32px);width:440px;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
+    dialog.style.cssText = "position:fixed;inset:0;margin:auto;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto;width:440px;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
     const form = document.createElement("form");
     form.method = "dialog";
     const label = document.createElement("label");
@@ -195,9 +195,10 @@ function setupEditor(node, widget, secret) {
     };
 }
 
-function applyAdvanced(node) {
+function applySettingsLayout(node) {
     const state = node[stateKey];
     const expanded = Boolean(node.properties?.goat_advanced_settings);
+    if (state.widgets.unload_model) state.widgets.unload_model.hidden = !["LM Studio", "Ollama"].includes(state.provider);
     for (const [widget, original] of state.advanced) {
         widget.hidden = !expanded;
         widget.computeSize = expanded ? original.computeSize : () => [0, -4];
@@ -304,7 +305,7 @@ app.registerExtension({
             state.toggle = this.addWidget("button", "Show advanced settings", null, () => {
                 this.properties ??= {};
                 this.properties.goat_advanced_settings = !this.properties.goat_advanced_settings;
-                applyAdvanced(this);
+                applySettingsLayout(this);
             }, { serialize: false });
             state.toggle.serialize = false;
             const providerChanged = widgets.provider.callback;
@@ -325,6 +326,7 @@ app.registerExtension({
                     for (const [name, value] of Object.entries(controls)) if (widgets[name]) widgets[name].value = value;
                     state.provider = provider;
                     syncContext(this);
+                    applySettingsLayout(this);
                 }
                 const url = widgets.base_url;
                 if (!url.value) url.value = defaults[provider] ?? "";
@@ -358,7 +360,7 @@ app.registerExtension({
             }
             if (!widgets.base_url.value) widgets.base_url.value = defaults[widgets.provider.value] ?? "";
             syncContext(this);
-            applyAdvanced(this);
+            applySettingsLayout(this);
             return result;
         };
         const configure = nodeType.prototype.onConfigure;
@@ -379,7 +381,7 @@ app.registerExtension({
                 state.refresh.name = "Refresh models";
                 if (!state.widgets.base_url.value) state.widgets.base_url.value = defaults[state.widgets.provider.value] ?? "";
                 syncContext(this);
-                applyAdvanced(this);
+                applySettingsLayout(this);
             }
             return result;
         };

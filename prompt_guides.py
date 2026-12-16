@@ -8,6 +8,9 @@ import re
 from .custom_guides import list_guides, load_guide
 
 
+_IDEOGRAM_T2I = "Ideogram 4.6 - T2I"
+_IDEOGRAM_EDIT = "Ideogram 4.6 - Image Edit"
+
 _GUIDE_FILES = {
     "MiniMax H3 - T2V / FL2V": ("MinimaxH3_T2V_FL2V_PromptGuide.md",),
     "MiniMax H3 - Ref2V": ("MinimaxH3_T2V_FL2V_PromptGuide.md", "MinimaxH3_Ref2V_PromptGuide.md"),
@@ -23,6 +26,8 @@ _GUIDE_FILES = {
     "Krea 2": ("Krea2_PromptGuide.md",),
     "MOSS Image": ("MossImage_PromptGuide.md",),
     "Fibo 2": ("Fibo2_PromptGuide.md",),
+    _IDEOGRAM_T2I: ("Ideogram46_T2I_PromptGuide.md",),
+    _IDEOGRAM_EDIT: ("Ideogram46_ImageEdit_PromptGuide.md",),
 }
 
 _MINIMAX_IMAGE_RATIO_FIELDS = {
@@ -72,6 +77,19 @@ def validate_guide_json(guide_name, text):
         raise RuntimeError(f"{guide_name} target_aspect_ratio must be a positive-integer W:H ratio.")
 
 
+def validate_ideogram_plain_text(text):
+    candidate = text.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*([\s\S]+?)\s*```", candidate, re.IGNORECASE)
+    if fence:
+        candidate = fence[1]
+    if candidate.startswith(("{", "[")):
+        try:
+            json.loads(candidate)
+        except json.JSONDecodeError:
+            return
+        raise RuntimeError("Ideogram 4.6 returned JSON while JSON output was disabled. Regenerate for plain text or enable JSON output.")
+
+
 def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_output=False, *, image_shapes=None):
     if guide_name == "None":
         return system_prompt
@@ -81,7 +99,10 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
         guide = "\n\n".join((guide_dir / filename).read_text(encoding="utf-8-sig") for filename in _GUIDE_FILES[guide_name])
         if guide_name == "MiniMax H3 - Pika":
             guide = guide.split("\n## 6. Running the examples with the CLI\n", 1)[0]
-        if guide_name in _MINIMAX_IMAGE_RATIO_FIELDS:
+        if guide_name in (_IDEOGRAM_T2I, _IDEOGRAM_EDIT):
+            if not json_output:
+                guide = guide.split("\n## JSON output\n", 1)[0]
+        elif guide_name in _MINIMAX_IMAGE_RATIO_FIELDS:
             guide += "\n\nUse the connected still images only in their stated roles. Sampled video frames do not count as source pictures."
         elif guide_name.startswith("MiniMax "):
             guide += "\n\nReference tag mapping: @imageN corresponds to <Picture N>, @videoN to <Video N>, and @audioN to <Audio N>."
@@ -102,7 +123,8 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
             guide += "\n\nConnected images are visual evidence for the text-writing LLM. For edits, @imageN corresponds to Picture N; preserve each supplied source/reference role. The downstream MOSS edit workflow must receive the same images separately and use the image edit LoRA."
         else:
             guide += "\n\nReference tag mapping: @imageN corresponds to @ImageN, @videoN to @VideoN, and @audioN to @AudioN."
-        guide += " Preserve the numbered association and the user's stated reference purpose; do not infer first/last-frame roles from the number of images. Only use references supplied by the user; examples in this guide are examples, not attached assets."
+        if guide_name not in (_IDEOGRAM_T2I, _IDEOGRAM_EDIT):
+            guide += " Preserve the numbered association and the user's stated reference purpose; do not infer first/last-frame roles from the number of images. Only use references supplied by the user; examples in this guide are examples, not attached assets."
     elif guide_name in _GUIDES:
         guide = _GUIDES[guide_name]
     elif isinstance(guide_name, str) and guide_name.startswith("Custom:"):
@@ -119,7 +141,26 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
     if not reference_names and guide_name in ("MiniMax H3 - T2V / FL2V", "MiniMax H3 - Ref2V"):
         references += " Use text-only T2VA: begin with integrated_multimodal_description, then overall_soundscape and non_diegetic_music. Omit the image-alignment instruction."
     mode = ""
-    if guide_name in _MINIMAX_IMAGE_RATIO_FIELDS:
+    if guide_name in (_IDEOGRAM_T2I, _IDEOGRAM_EDIT):
+        if guide_name == _IDEOGRAM_EDIT:
+            image_names = sorted((name for name in reference_names if name.startswith("image")), key=lambda name: int(name[5:]))
+            pictures = []
+            for name in image_names:
+                count, _, _ = (image_shapes or {}).get(name, (1, 0, 0))
+                for index in range(count):
+                    label = f"@{name}" if count == 1 else f"@{name} image {index + 1}/{count}"
+                    pictures.append(f"{label} corresponds to image {len(pictures) + 1}.")
+            references = "\n".join(pictures) or "No still images are connected. Write the requested edit for the downstream source image using only details from the prompt idea."
+            references += " Ignore video and audio. Use the same still image order downstream."
+            mode = "Ideogram 4.6 Dev image editing. "
+        else:
+            references = "Describe a standalone image. If the user asks to use an attachment for inspiration, describe its relevant visible features directly without reference labels."
+            mode = "Ideogram 4.6 Dev text-to-image. "
+        if json_output:
+            mode += "Return one valid JSON object using this guide's native Ideogram schema, without Markdown fences or surrounding prose."
+        else:
+            mode += "Return plain-language prompt text only. The JSON output setting is disabled, so do not emit JSON even if the prompt idea requests it. Omit field labels and Markdown."
+    elif guide_name in _MINIMAX_IMAGE_RATIO_FIELDS:
         if guide_name == "MiniMax H3 - Image Edit":
             image_names = sorted((name for name in reference_names if name.startswith("image")), key=lambda name: int(name[5:]))
             pictures = []

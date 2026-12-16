@@ -58,7 +58,7 @@ await settings.link((specifier) => specifier === "./security.js" ? module : new 
 await settings.evaluate();
 class SettingsNode {
     constructor() {
-        this.widgets = Object.entries({ provider: "OpenRouter", model: "test", api_key: "first-provider-key", api_key_env: "", base_url: "", context_window: 0, remember_context: false }).map(([name, value]) => ({ name, value, computeSize: () => [100, 20] }));
+        this.widgets = Object.entries({ provider: "OpenRouter", model: "test", api_key: "first-provider-key", api_key_env: "", base_url: "", context_window: 0, remember_context: false, unload_model: true }).map(([name, value]) => ({ name, value, computeSize: () => [100, 20] }));
         this.size = [560, 400];
     }
     addWidget(type, name, value, callback) {

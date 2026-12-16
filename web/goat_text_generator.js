@@ -16,14 +16,15 @@ const textAreaControl = Symbol("goatTextArea");
 const copyResetTimer = Symbol("goatCopyResetTimer");
 const areaTitles = { prompt_idea: "Prompt Idea", system_prompt: "System Prompt", generated_text: "Output" };
 
+function hasInputLink(node, index) {
+    return node.getInputLink(index) || [...(node.graph?.floatingLinks?.values() ?? [])]
+        .some((link) => link.target_id === node.id && link.target_slot === index);
+}
+
 function trimUnusedMediaInputs(node) {
     for (const group of ["images", "videos", "audios"]) {
         const inputs = node.inputs.filter((input) => input.name.startsWith(`${group}.`));
-        const lastConnected = inputs.findLastIndex((input) => {
-            const index = node.inputs.indexOf(input);
-            return node.getInputLink(index) || [...(node.graph?.floatingLinks?.values() ?? [])]
-                .some((link) => link.target_id === node.id && link.target_slot === index);
-        });
+        const lastConnected = inputs.findLastIndex((input) => hasInputLink(node, node.inputs.indexOf(input)));
         for (const input of inputs.slice(lastConnected + 2).reverse()) {
             node.removeInput(node.inputs.indexOf(input));
         }
@@ -64,6 +65,13 @@ function scheduleInputOrder(node) {
     if (node[inputOrderPending] != null) return;
     node[inputOrderPending] = requestAnimationFrame(() => {
         try {
+            // Older workflows saved sockets for these hidden context widgets.
+            for (let index = node.inputs.length - 1; index >= 0; index--) {
+                const { name } = node.inputs[index];
+                if ((name === "context_session" || name === "context_reset") && !hasInputLink(node, index)) {
+                    node.removeInput(index);
+                }
+            }
             trimUnusedMediaInputs(node);
             // Grow a missing spare slot after the saved references have been restored.
             for (const [group, limit] of [["images", 10], ["videos", 4], ["audios", 6]]) {
@@ -183,6 +191,7 @@ function setupTextArea(node, widget, defaultHeight) {
         boxSizing: "border-box", resize: "none", overflowY: "auto",
     });
     textarea.setAttribute("aria-label", areaTitles[widget.name]);
+    textarea.setAttribute("data-capture-wheel", "true");
     panel.append(header, textarea, handle);
     // A custom DOM type keeps the same controls in classic and Nodes 2.0.
     widget.type = "goat_text_area";

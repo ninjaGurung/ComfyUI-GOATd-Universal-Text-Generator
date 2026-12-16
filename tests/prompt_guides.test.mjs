@@ -292,6 +292,20 @@ test("menu preserves bundled groups and offers custom folder rename without seri
     assert.equal(s.widget.value, "Custom:one");
 });
 
+test("Ideogram 4.6 groups both built-in guides and saves their full values", async () => {
+    const builtins = ["None", "Ideogram 4.6 - Image Edit", "Ideogram 4.6 - T2I"];
+    const s = setup({ builtins });
+    const menu = await s.open();
+    const folder = menu.find((item) => item?.content === "📁 Ideogram 4.6");
+    assert.equal(folder.guideActions, undefined);
+    assert.deepEqual(Array.from(folder.submenu.options, (item) => item.content), ["Image Edit", "T2I"]);
+    for (const [index, item] of folder.submenu.options.entries()) {
+        item.callback();
+        assert.equal(s.widget.value, builtins[index + 1]);
+        assert.equal(menu.some((entry) => entry?.content === s.widget.value), false);
+    }
+});
+
 test("import sends local multipart file/name/folder and updates every live widget", async () => {
     const s = setup();
     const menu = await s.open();
