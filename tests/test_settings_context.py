@@ -30,7 +30,9 @@ class SettingsContextTests(unittest.TestCase):
     def test_toggle_is_appended_and_does_not_enter_output_settings(self):
         ids = [item.id for item in Settings.define_schema().inputs]
         expected = [name for name in BASE_DEFAULTS if name not in namespace["PROMPT_INPUTS"]]
-        self.assertEqual(ids, expected + ["remember_context", "unload_model"])
+        self.assertEqual(ids, expected + ["remember_context", "unload_model", "negative_prompt"])
+        self.assertIs(self.settings()["negative_prompt"], False)
+        self.assertIs(self.settings(negative_prompt=True)["negative_prompt"], True)
         self.assertNotIn("remember_context", self.settings(remember_context=True))
 
     def test_unload_model_is_enabled_by_default_and_can_be_disabled(self):

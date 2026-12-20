@@ -1,6 +1,6 @@
 # GOAT'd Text Generator 🐐
 
-Write prompts, captions, descriptions, summaries, and other text inside ComfyUI using a hosted or local LLM. Connect the `text` output to CLIP Text Encode, a text viewer, or any compatible STRING input.
+Write prompts, captions, descriptions, summaries, and other text inside ComfyUI using a hosted or local LLM. Connect the **Positive prompt** output to CLIP Text Encode, a text viewer, or any compatible STRING input.
 
 Created by [ninjaGurung](https://github.com/ninjaGurung).
 
@@ -53,7 +53,7 @@ Restart ComfyUI and hard-refresh the browser.
 1. Connect **GOAT'd Text Generator Settings** to the Generator's `settings` input.
 2. Choose a provider and model. For **ComfyUI Local**, connect a generation-capable model to `clip` instead.
 3. Write your request in **Prompt Idea**. Set the response style in **System Prompt** and select a guide, or **None**.
-4. Connect any references and click **Run**. Read **Output** or send `text` to another node.
+4. Connect any references and click **Run**. Read **Output** or connect **Positive prompt** to another node.
 
 ```mermaid
 flowchart LR
@@ -90,11 +90,18 @@ Screenshots may show additional optional preview nodes.
 | **images / videos / audios** | Optional references: up to 10 image, 4 video, and 6 audio sockets. |
 | **clip** | A generation-capable model for ComfyUI Local. |
 | **settings** | Connection from the Settings node. |
-| **Output / text** | Read-only preview and STRING output. |
+| **Output / Positive prompt** | Read-only preview and STRING socket for the positive prompt. |
+| **Negative prompt** | STRING socket and read-only preview when enabled in Settings. Switching it off removes links from this socket. |
 | **info** | JSON-formatted STRING with provider/model, parameters, timing, token usage when available, media counts, and context information. Connect to ShowAny or a STRING viewer. |
-| **New context** | Clears remembered turns, Prompt Idea, and Output; keeps System Prompt and Prompt Guide. Shown when memory is enabled. |
+| **New context** | Clears remembered turns, Prompt Idea, Output and Negative Prompt. Keeps System Prompt and Prompt Guide. Shown when memory is enabled. |
 
-Type `@` in either prompt field to select a connected reference, such as `@image1`. All connected media are sent, including untagged inputs. Remove unused connections; a tag must point to a connected socket.
+Type `@` in either prompt field to select a connected reference, such as `@image1`. All connected images, videos and audio are sent even when untagged. Disconnect unused inputs.
+
+Each image has an optional matching **MASK**. Connect an image to `image1` and its mask to `mask1`, then try `Replace the fabric in @mask1 with dark blue linen. Keep the seams and lighting of @image1.` Only masks tagged in Prompt Idea or System Prompt are used. White selects the region, black leaves it unchanged, and gray gives partial emphasis. A single mask applies to the whole image batch, or supply one per image.
+
+Keep the mask on the original image canvas. A cropped MASK has no position data. To restore it, use **SolidMask** with value 0 and the image width and height, then **MaskComposite** with the crop as source, the original X/Y offsets and `add`. If the offsets are unknown, use the uncropped mask. Resize only when the mask already covers the same full frame.
+
+GOAT'd sends the originals first, then a red-highlighted grayscale copy with measured selection bounds for each tagged mask and batch member. When a selection fits entirely in one half or quarter, GOAT'd adds that location beside the tag in the outgoing idea. The preview color only marks the selection. The prompt describes the masked region by location and subject. Use a model that accepts multiple images. The guide keeps the original image numbering. For inpainting, also connect the actual mask to your downstream editing workflow. The generated text alone cannot enforce a pixel boundary.
 
 Suggestions include image thumbnails, video first frames, and audio waveform symbols. Hover or focus a tag to preview its reference. Media without an available preview shows a placeholder.
 
@@ -115,6 +122,7 @@ Media support depends on both provider and model. Video frame mode sends visuals
 | **thinking / reasoning_effort** | Reasoning mode and effort, where supported. Some models always reason. |
 | **Unload model** | On by default for LM Studio and Ollama. Releases the provider model after prompt generation. |
 | **seed / control after generate** | Request repeatable sampling; keep or change the seed after a run. `-1` leaves it unset/random. |
+| **Negative Prompt** | Off by default. The provider returns both prompts in one response. GOATd moves the top-level JSON string `negative_prompt` or the final `Negative prompt:` section into a separate read-only field below Output. Both prompts share the output token budget. |
 | **json_output** | Default **false**. Enable to request and validate a JSON object. Requires model support. |
 | **Remember context / context_window** | Enable text memory at **8192 tokens**, or edit the limit. Disable for **0**; re-enabling restores the last custom limit. |
 | **max_output_tokens** | Output budget; reasoning may consume part of it. |
@@ -136,7 +144,7 @@ For Qwen3.5-9B Abliterated prompt enhancement, start with **Thinking Disabled**,
 
 Model, reasoning, credentials, endpoint, and advanced settings are remembered separately per provider while the node is open. The current provider's settings are saved in the workflow; entered API keys stay in memory.
 
-The context meter estimates text usage. As the window fills, the selected model summarizes older text turns before removing them, keeping recent turns where space permits. Summaries can lose details and add requests, latency, and provider charges. If a summary fails, cannot fit, or the window is too small, the oldest complete turns are dropped. The `info` output reports summary requests and status. Previous media is not remembered; media still connected is sent again each run. Memory clears on backend restart; sessions idle for an hour are removed on the next memory lookup. Storage caps can also evict history. The estimate excludes media tokens and does not reserve the response budget; model/provider limits still apply.
+The context meter estimates text usage. As the window fills, the selected model summarizes older text turns before removing them, keeping recent turns where space permits. Summaries can lose details and add requests, latency, and provider charges. If a summary fails, cannot fit, or the window is too small, the oldest complete turns are dropped. The `info` output reports summary requests and status. Previous media is not remembered. Each run sends connected media and only the masks tagged in the current prompt fields. Memory clears on backend restart; sessions idle for an hour are removed on the next memory lookup. Storage caps can also evict history. The estimate excludes media tokens and does not reserve the response budget; model/provider limits still apply.
 
 ## Prompt guides
 
@@ -144,27 +152,65 @@ Guides help write prompts for a target image/video model; they do not load it or
 
 | Guide | Use |
 | --- | --- |
-| **MiniMax H3** | T2V / FL2V, Ref2V, Singularity, and Pika video prompts. MiniMax H3 Image has separate Image Edit and Text 2 Image guides. Both return a caption in plain-text mode and add the canvas ratio in JSON mode. |
+| **MiniMax H3** | T2V / FL2V, Ref2V, Singularity, and Pika video guides plus one **Image** guide for generation and editing. |
 | **Seedance 2.0 / 2.5**, **Wan 3.0** | Scene, action, camera, reference, and sound instructions. |
-| **Ideogram 4.6** | Separate T2I and Image Edit guides for Ideogram 4.6 Dev. Plain text by default. Enable JSON output for native generation or edit captions. |
+| **HappyWan**, **Muse Video 2** | Text-to-video, frame guidance, multimodal references, editing and continuation. |
+| **Ideogram 4.6** | One guide for standalone generation, editing and reference-guided composition. It chooses the caption form from the Prompt Idea. |
 | **Fibo 2** | Dev generation/editing and Edit Turbo editing. Plain language by default; VGL JSON when json_output is enabled. |
 | **MOSS Image** | Still-image captions, exact visible text, layout JSON, and edit instructions beginning with “Change only”. |
-| **Qwen Image 2.1**, **FLUX.2 Klein 9B**, **Krea 2** | Image prompts with composition, appearance, and reference roles. |
-| **GPT Image 2.5**, **Nano Banana Pro** | Image generation/editing instructions and text requirements. |
+| **[SenseNova U1.6](https://github.com/OpenSenseNova/SenseNova-U1/blob/main/docs/u1.6_model.md)** | One guide for new images, targeted edits and multi-image compositions. Keeps literal text in its original script and preserves unchanged chart data and labels. |
+| **[FLUX 3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein-pup/blob/main/system_prompts.json)** | Expands ideas into scene captions, edit instructions or new compositions from references. Request bounding boxes explicitly for a caption with a FLUX element table. |
+| **FLUX.2 Klein 9B** | Scene captions, targeted or global edits, multi-reference composition, inpainting and outpainting. |
+| **Qwen Image 2.1** | Generation, scoped edits, multi-reference composition, transparent assets and extraction, inpainting, outpainting and visual layouts. |
+| **Krea 2** | Image prompts with composition, appearance, and reference roles. |
+| **Nano Banana 3** | Generation, edits, reference composition, transparent assets, layer decomposition and restoration. |
+| **GPT Image 2.6** | Generation and editing briefs, reference composition, transparent assets, vector artwork and looping animation prompts. |
+| **Nano Banana Pro** | Image generation and editing instructions for Gemini 3 Pro Image. |
 
-State reference roles explicitly, including first/last frames when needed. For Fibo, keep reference order consistent with the downstream image workflow. MOSS edit instructions describe the change and what stays unchanged; supply the same source images separately to the downstream MOSS workflow with the image edit LoRA.
+Keep still images in the same order in GOAT'd and the downstream workflow. Name their roles in **Prompt Idea**. For example, `Put the bag from @image2 on the chair in @image1. Keep the room and camera angle.` In video prompts, name first and last frames explicitly when needed. For MOSS editing, also supply the source images to the downstream workflow with the edit LoRA.
 
-For MiniMax H3 Image Edit, connect the source images and put any explicit canvas ratio in the Prompt Idea. With JSON output enabled, Image Edit returns `expanded_caption` and `target_aspect_ratio`. Text 2 Image returns `expanded_caption` and `aspect_ratio`, using the ten ratios in the supplied Text 2 Image schema.
+| Image guide | JSON output off | JSON output on |
+| --- | --- | --- |
+| **FLUX.2 Klein 9B** | Scene caption or edit in prose with ordinal references. | A `prompt` string by default. Explicit structured requests may use descriptive fields. |
+| **FLUX 3 Image Klein** | Prose by default. A requested box layout includes the native array after the caption. | A `prompt` string containing the complete caption and any native box array. |
+| **Qwen Image 2.1** | Prose with local `<image1>` tags or numbered references when the Prompt Idea specifies Alibaba Model Studio. | A `prompt` string. |
+| **Ideogram 4.6** | Prose generation caption or edit instruction. | A native generation caption with `compositional_deconstruction` or an edit object with `instruction_caption`. |
+| **MiniMax H3 → Image** | One caption for standalone generation or reference-guided editing. | `expanded_caption` with `aspect_ratio` for generation or `target_aspect_ratio` for edits. |
+| **SenseNova U1.6** | One line of prose. | A `prompt` string. |
+| **Nano Banana 3**, **GPT Image 2.6** | A finished image or edit prompt. | A `prompt` string. |
+| **HappyWan**, **Muse Video 2** | A finished video instruction with mapped references when used. | A `prompt` string. |
 
-For Ideogram 4.6 Image Edit, connect the base image first and pass the same ordered images to the Ideogram workflow. To use the generated caption verbatim in the native ComfyUI templates, turn off the downstream Ideogram 4.6 Magic Prompt rewrite.
+**Negative Prompt** adds a separate field below **Output** in either mode. GOAT'd splits it from the main text before returning the caption or native JSON. Use it with downstream workflows that accept a negative input. Put essential exclusions in the main prompt for endpoints that only consume a positive prompt, including Alibaba Qwen Image 2.1 and Ideogram 4.6.
 
-Ideogram 4.6 guide sources include the [Magic Prompt LoRA](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/tree/main/magic_prompt_lora), [Dev caption schemas](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md), [JSON Prompting](https://docs.ideogram.ai/prompting/json-prompting), [Prompt Structure](https://docs.ideogram.ai/prompting/prompt-structure), and [r/StableDiffusion editing examples](https://www.reddit.com/r/StableDiffusion/comments/1yh6ok1/ideogram_46_can_be_great_at_editing/).
-
-To match the supplied Text 2 Image sampling values where supported, set **Thinking** to enabled, **Max output tokens** to 4096, **Temperature** to 1.0, **Top P** to 0.95, **Top K** to 20, **Min P** to 0.0, **Presence penalty** to 0.0, and **Repetition penalty** to 1.0. Set **Reasoning effort** to `xhigh` when the provider and model support extra-high effort. LM Studio uses the model's advertised reasoning options. Groq and Cerebras models capped at `high` use `high`. The attachment's `preserve_thinking` setting is provider-specific.
+- **FLUX.2 Klein 9B** uses natural-language reference roles. The hosted BFL endpoint supports four references. Local workflows have their own capacity. Green padding is specific to the linked outpaint workflow. [BFL overview](https://docs.bfl.ai/flux_2/flux2_overview) · [ComfyUI outpainting](https://comfy.org/hub/workflows/flux-2-klein-9b-image-extend-a8d874e28508/)
+- **FLUX 3 Image Klein** uses ordinals for ordinary edits and zero-based source tags for box edits. Ask for zero-based reference tags in **Prompt Idea** to get the native box-edit caption and its element table. Pass the expanded caption directly to the downstream workflow with the same reference order. [BFL upsampler formats](https://huggingface.co/black-forest-labs/flux-3-image-klein-pup/blob/main/system_prompts.json)
+- **Qwen Image 2.1** supports native transparent assets. Use an RGBA-capable workflow and save as PNG to keep alpha. [Qwen model guide](https://github.com/QwenLM/Qwen-Image-2.1) · [ComfyUI edit template](https://comfy.org/hub/workflows/qwen-image-2-1-image-edit-5fbe136ba6f9/) · [Alibaba API guide](https://www.alibabacloud.com/help/en/model-studio/qwen-image-edit-guide)
+- **Ideogram 4.6** is a single entry in the guide dropdown. When opening a saved ComfyUI workflow, its former T2I or Image Edit selection moves to this entry. Say when a reference should serve only as inspiration for a standalone caption. Use the first image as the default base in the native edit template. Turn off downstream Magic Prompt to use the GOAT'd caption directly. [Native caption schemas](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md) · [Ideogram model settings](https://docs.ideogram.ai/create/models)
+- **MiniMax H3 Image** replaces the two former image options. Opening an older ComfyUI workflow moves its selection to **MiniMax H3 → Image**. Give any explicit whole-canvas ratio in the Prompt Idea. [MiniMax model guide](https://github.com/MiniMax-AI/MiniMax-H3-Image) · [ComfyUI edit template](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_minimax_h3_image_edit.json)
+- **Nano Banana 3** describes alpha assets, isolated objects and aligned layers. Select the corresponding output mode in the downstream Gemini workflow. [Gemini image guide](https://ai.google.dev/gemini-api/docs/image-generation)
+- **GPT Image 2.6** replaces the 2.5 guide in saved ComfyUI workflows. Select supported SVG, GIF or transparent output settings downstream when needed. [OpenAI image prompting](https://developers.openai.com/api/docs/guides/image-prompting?model=gpt-image-2.6)
+- **HappyWan** and **Muse Video 2** map image, video and audio references separately in upload order. Give each reference its role in Prompt Idea and pass the same media in order to the downstream workflow. [HappyWan prompting](https://help.aliyun.com/en/model-studio/happywan-video-generation-prompt-guide) · [Muse Video 2 model guide](https://dev.meta.ai/models/muse-video)
 
 Choose **+ Add a prompt guide** in the guide dropdown to import Markdown, UTF-8/UTF-16 text, DOCX, or a PDF with selectable text. Name the guide and choose no folder, an existing custom folder, or **+ New folder…**. Pencil and trash buttons beside custom guides and folders let you rename or delete them; bundled entries have no edit controls. Deletion asks for confirmation. Deleting a folder keeps its guides in the main list; deleting a guide resets open nodes using it to **None**. Imports are saved as text with a catalog in `prompt_guides/custom/` and appear immediately, including after restarting. Renames preserve saved workflow selections. Copy this directory when moving custom guides to another installation.
 
 Uploads are limited to 8 MB and extracted text to 2 million characters; PDFs support up to 200 pages and require PyMuPDF in ComfyUI's Python environment. Legacy `.doc` files must be exported as DOCX or text; scanned PDFs need text extraction first. Importing stays local; selected guide text is included in the prompt sent to your chosen LLM provider.
+
+### Layout from Create Bounding Boxes
+
+1. Draw the layout in ComfyUI's **Create Bounding Boxes** node. Set each box to text or object, add a short description, and enter any exact lettering in its **text** field.
+2. Connect that node's **elements** output to **layout_elements** on **GOAT'd Text Generator**. In **Prompt Idea**, describe the overall scene, style, and how the elements should look together.
+3. Select **MOSS Image**, **FLUX 3 Image Klein**, or **Ideogram 4.6** for a native generation layout. For MOSS, set **layout_width** and **layout_height** to the same dimensions as the box canvas and downstream image. Both default to 1024. Connect GOAT'd's **text** output to the downstream prompt. For FLUX with **JSON Output** enabled, extract the `prompt` string first.
+
+### Optional output framing
+
+`layout_width` and `layout_height` normally convert normalized MOSS boxes into centered pixel coordinates. FLUX 3 and Ideogram boxes stay on their normalized grid.
+
+- Enable **Use Layout Aspect Ratio** and set those dimensions to guide framing, including requests without boxes.
+- With the toggle off, set **Aspect Reference** to a connected socket such as `image2` to use its proportions. Leave it blank to skip the hint. The width and height take precedence when the toggle is on.
+
+GOAT'd sends the reduced width-to-height ratio as prompt context. A guide can use it for a required field such as MiniMax's `aspect_ratio` or `target_aspect_ratio`. The 1024 defaults imply a square target only when the toggle is enabled. Set the actual output size in the downstream generator. Aspect guidance keeps linked box geometry intact.
+
+Linked elements are sent to the selected LLM as text. The LLM writes the scene and element descriptions, and GOAT'd inserts the original coordinates and exact copy when building the native prompt. MOSS and Ideogram emit their native layout JSON automatically. Other guides use the elements as composition context in their usual prompt format. The socket supplies the target generation layout. Rendered placement still depends on the image model.
 
 ## Providers
 
@@ -179,7 +225,7 @@ Uploads are limited to 8 MB and extracted text to 2 million characters; PDFs sup
 | OpenAI-compatible | `https://api.openai.com/v1` or your server | `OPENAI_API_KEY` |
 | ComfyUI Local | Connected CLIP model; no server | Not needed |
 
-Enter a key in **api_key**, or create an environment variable before launching ComfyUI and leave **api_key** empty. **api_key_env** can stay blank to use the default variable above. Use environment variables to keep keys out of shared workflows. Prompts and connected media are sent to the selected endpoint.
+Enter a key in **api_key**, or create an environment variable before launching ComfyUI and leave **api_key** empty. **api_key_env** can stay blank to use the default variable above. Use environment variables to keep keys out of shared workflows. The selected endpoint receives prompts, connected images, video and audio, and highlighted copies for tagged masks.
 
 ### Credentials and access
 

@@ -9,13 +9,14 @@ let nextListId = 0;
 function connectedTags(node) {
     const tags = [];
     for (const [index, input] of (node.inputs ?? []).entries()) {
-        const match = /^(?:images\.|videos\.|audios\.)?(image|video|audio)(\d+)$/.exec(input.name);
+        const match = /^(?:images\.|masks\.|videos\.|audios\.)?(image|mask|video|audio)(\d+)$/.exec(input.name);
         if (match && node.isInputConnected(index)) {
             tags.push({ tag: `@${match[1]}${match[2]}`, kind: match[1], number: Number(match[2]) });
         }
     }
-    const kinds = { image: 0, video: 1, audio: 2 };
-    return tags.sort((a, b) => kinds[a.kind] - kinds[b.kind] || a.number - b.number)
+    const kinds = { image: 0, mask: 0, video: 1, audio: 2 };
+    return tags.filter((item) => item.kind !== "mask" || tags.some((other) => other.tag === `@image${item.number}`))
+        .sort((a, b) => kinds[a.kind] - kinds[b.kind] || a.number - b.number || a.kind.localeCompare(b.kind))
         .map((item) => item.tag);
 }
 
@@ -200,7 +201,7 @@ export function mountTagSuggestions(node, widget) {
         text.replaceChildren();
         references = [];
         let end = 0;
-        for (const match of textarea.value.matchAll(/(?<![\p{L}\p{N}_@])@(image|video|audio)(\p{Nd}+)(?![\p{L}\p{N}_])/gu)) {
+        for (const match of textarea.value.matchAll(/(?<![\p{L}\p{N}_@])@(image|mask|video|audio)(\p{Nd}+)(?![\p{L}\p{N}_])/gu)) {
             text.appendChild(doc.createTextNode(textarea.value.slice(end, match.index)));
             const range = { text: match[0], start: match.index, end: match.index + match[0].length };
             const present = tags.includes(range.text);

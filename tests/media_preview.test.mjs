@@ -45,6 +45,9 @@ test("only the tagged connected input resolves, with safe disconnected/audio fal
     assert.equal(resolveMediaPreview(disconnected, "@image1").url, undefined);
     assert.equal(resolveMediaPreview(node(source, "audio"), "@audio1").kind, "audio");
     assert.equal(resolveMediaPreview(node(source, "audio"), "@audio1").url, undefined);
+    const mask = resolveMediaPreview(node(source, "mask"), "@mask1");
+    assert.equal(mask.title, "@mask1: LoadImage");
+    assert.equal(mask.url, undefined);
 });
 
 test("explicit reroutes and subgraph outputs resolve without following transforms or cycles", () => {

@@ -8,14 +8,14 @@ import torch.nn.functional as F
 
 import comfy.audio
 
-from .media import _connected, _TAG, _video_frame_counts, _video_frames
+from .media import _connected, _image_frames, _TAG, _video_frame_counts, _video_frames
 from .stop_sequences import parse_stop_sequences
 
 
 _REASONING_HEADING = re.compile(r"\s*(?:#{1,6}[ \t]+)?(?:\*\*|__)?(?:thinking|reasoning) process(?:\*\*|__)?[ \t]*:", re.IGNORECASE)
 
 
-def _media(prompt, system_prompt, images, videos, audios, video_mode, video_frame_count):
+def _media(prompt, system_prompt, images, videos, audios, video_mode, video_frame_count, masks=None):
     images = _connected(images, "image", 10)
     videos = _connected(videos, "video", 4)
     audios = _connected(audios, "audio", 6)
@@ -32,13 +32,10 @@ def _media(prompt, system_prompt, images, videos, audios, video_mode, video_fram
 
     frames = []
     labels = []
-    for name, image in images.items():
-        if image.ndim != 4 or image.shape[0] == 0:
-            raise ValueError(f"@{name} requires a nonempty IMAGE batch [B,H,W,C].")
-        for index, frame in enumerate(image):
-            frames.append(frame)
-            labels.append(f"@{name}" if image.shape[0] == 1 else f"@{name} image {index + 1}/{image.shape[0]}")
-    frame_counts = _video_frame_counts(images, videos, video_frame_count)
+    for label, frame in _image_frames(images, masks):
+        frames.append(frame)
+        labels.append(label)
+    frame_counts = _video_frame_counts(images, videos, video_frame_count, masks=masks)
     for name, video in videos.items():
         for timestamp, frame in _video_frames(video, frame_counts[name], unique=video_frame_count == 0):
             frames.append(frame)
@@ -124,11 +121,11 @@ def _decode_local_answer(clip, tokens, generated_ids):
     return text
 
 
-def generate_local(clip, prompt_idea, system_prompt, thinking, max_output_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, seed, stop_sequences, images=None, videos=None, audios=None, video_mode="auto", video_frame_count=0):
+def generate_local(clip, prompt_idea, system_prompt, thinking, max_output_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, seed, stop_sequences, images=None, videos=None, audios=None, video_mode="auto", video_frame_count=0, masks=None):
     if clip is None:
         raise ValueError("Connect a generation-capable model from Load CLIP to the clip input for ComfyUI Local.")
     stops = parse_stop_sequences(stop_sequences)
-    prompt, image, audio, source_images = _media(prompt_idea, system_prompt, images, videos, audios, video_mode, video_frame_count)
+    prompt, image, audio, source_images = _media(prompt_idea, system_prompt, images, videos, audios, video_mode, video_frame_count, masks)
     seed = seed if seed >= 0 else random.getrandbits(63)
     modes = (thinking,) if thinking == "disabled" else (thinking, "disabled")
     for mode in modes:

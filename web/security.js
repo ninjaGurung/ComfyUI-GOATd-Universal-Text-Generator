@@ -1,5 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
+import { createDialog, dialogActions } from "./dialogs.js";
 
 let accessToken = "";
 let tokenPrompt;
@@ -12,26 +13,18 @@ export function keyValue(widget) {
 function askToken() {
     if (tokenPrompt) return tokenPrompt;
     tokenPrompt = new Promise((resolve) => {
-        const dialog = document.createElement("dialog");
-        dialog.style.cssText = "position:fixed;inset:0;margin:auto;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto";
-        const form = document.createElement("form");
+        const { dialog, form, body } = createDialog("Connect to GOATd", "Enter the access token configured on your ComfyUI server.");
         form.method = "dialog";
         const label = document.createElement("label");
-        label.textContent = "GOAT server access token";
+        label.textContent = "Server access token";
         const input = document.createElement("input");
         input.type = "password";
         input.autocomplete = "off";
-        input.style.cssText = "display:block;margin:12px 0";
+        input.spellcheck = false;
         label.append(input);
-        const submit = document.createElement("button");
-        submit.textContent = "Connect";
-        const cancel = document.createElement("button");
-        cancel.type = "button";
-        cancel.textContent = "Cancel";
-        cancel.onclick = () => dialog.close();
-        form.append(label, submit, cancel);
+        body.append(label);
+        dialogActions(dialog, form, "Connect");
         form.onsubmit = () => { accessToken = input.value; };
-        dialog.append(form);
         dialog.addEventListener("close", () => {
             dialog.remove();
             resolve(accessToken);

@@ -9,12 +9,14 @@ import wave
 
 import av
 import numpy as np
+import torch
 from PIL import Image
 
 from comfy_api.latest import Types
 
 
 _TAG = re.compile(r"(?<![\w@])@(image|video|audio)(\d+)(?!\w)")
+_MASK_TAG = re.compile(r"(?<![\w@])@(mask(\d+))(?!\w)")
 _IMAGE_ONLY = {"Cerebras", "LM Studio", "Ollama", "Groq", "OpenCode"}
 
 
@@ -27,6 +29,93 @@ def _connected(items, prefix, maximum):
             raise ValueError(f"Unknown media input {name}. Use {prefix}1 through {prefix}{maximum}.")
         connected[name] = value
     return dict(sorted(connected.items(), key=lambda item: int(item[0][len(prefix):])))
+
+
+def referenced_masks(prompt, system_prompt, images, masks):
+    selected = {}
+    for text in (prompt, system_prompt):
+        for match in _MASK_TAG.finditer(text):
+            name, number = match.groups()
+            if (masks or {}).get(name) is None:
+                raise ValueError(f"@{name} has no connected mask. Connect it or remove that reference.")
+            if (images or {}).get("image" + number) is None:
+                raise ValueError(f"@{name} needs its matching @image{number}.")
+            selected[name] = masks[name]
+    selected = _connected(selected, "mask", 10)
+    hints = {}
+    for name, mask in selected.items():
+        source = "image" + name[4:]
+        image = images[source]
+        if image.ndim != 4 or image.shape[0] == 0:
+            raise ValueError(f"@{source} requires a nonempty IMAGE batch [B,H,W,C].")
+        if mask.ndim == 2:
+            mask = mask.unsqueeze(0)
+        if mask.ndim != 3 or mask.numel() == 0 or mask.shape[0] not in (1, image.shape[0]):
+            raise ValueError(f"@{name} needs one nonempty mask or one per @{source} batch member.")
+        if mask.shape[1:] != image.shape[1:3]:
+            if (mask > 0).any():
+                raise ValueError(
+                    f"@{name} is {mask.shape[2]}×{mask.shape[1]}. @{source} needs a full-size {image.shape[2]}×{image.shape[1]} mask. "
+                    "For a crop, use MaskComposite with the original X/Y on a black mask of the image size."
+                )
+            # Load Image returns a 64x64 empty mask for images without alpha.
+            mask = mask.new_zeros((1, 1, 1))
+        locations = [_mask_location(weight) for weight in mask]
+        selected[name] = (mask, locations)
+        sides = {side for side, _ in locations}
+        if len(sides) == 1 and locations[0][0]:
+            hints[name] = f"the masked area on the {locations[0][0]} (@{name})"
+
+    # Small vision models can miss a position given only in attachment labels.
+    prompt = _MASK_TAG.sub(lambda match: hints.get(match[1], match[0]), prompt)
+    return prompt, selected
+
+
+def _mask_location(weight):
+    height, width = weight.shape
+    active = weight > 0
+    columns = active.any(dim=0).nonzero().flatten()
+    if not columns.numel():
+        return "", "empty mask"
+    rows = active.any(dim=1).nonzero().flatten()
+    left, right = int(columns[0]), int(columns[-1]) + 1
+    top, bottom = int(rows[0]), int(rows[-1]) + 1
+    horizontal = "left" if right <= width / 2 else "right" if left >= width / 2 else ""
+    vertical = "upper" if bottom <= height / 2 else "lower" if top >= height / 2 else ""
+    side = ""
+    if horizontal and vertical:
+        side = f"{vertical} {horizontal} quarter"
+    elif horizontal or vertical:
+        side = f"{horizontal or vertical} half"
+    bounds = f"{left / width:.1%} to {right / width:.1%} from left, {top / height:.1%} to {bottom / height:.1%} from top"
+    return side, f"red highlight, {side + ', ' if side else ''}bounds {bounds}"
+
+
+def _image_frames(images, masks):
+    for name, image in images.items():
+        if image.ndim != 4 or image.shape[0] == 0:
+            raise ValueError(f"@{name} requires a nonempty IMAGE batch [B,H,W,C].")
+        for index, frame in enumerate(image):
+            label = f"@{name}" if image.shape[0] == 1 else f"@{name} image {index + 1}/{image.shape[0]}"
+            yield label, frame
+
+    # Keep original picture numbering intact for downstream prompt guides.
+    for name, (mask, locations) in (masks or {}).items():
+        source = "image" + name[4:]
+        image = images[source]
+        for index, frame in enumerate(image):
+            member = 0 if mask.shape[0] == 1 else index
+            weight = mask[member].to(frame).clamp(0, 1)
+            # A grayscale background keeps the marker visible even on red objects.
+            gray = frame[..., :3].mean(dim=-1, keepdim=True)
+            preview = frame.clone()
+            preview[..., :3] = torch.lerp(gray, frame.new_tensor([1, 0, 0]), weight.unsqueeze(-1) * 0.65)
+            if frame.shape[-1] == 4:
+                preview[..., 3] = torch.maximum(frame[..., 3], weight)
+            label = f"@{name} on @{source}"
+            if image.shape[0] > 1:
+                label += f" image {index + 1}/{image.shape[0]}"
+            yield f"{label} ({locations[member][1]})", preview
 
 
 def _image_data(image):
@@ -55,11 +144,12 @@ def _video_data(video):
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def _video_frame_counts(images, videos, count, max_per_video=12):
+def _video_frame_counts(images, videos, count, max_per_video=12, masks=None):
     if count > 0 or not videos:
         return {name: count for name in videos}
-    image_count = sum(image.shape[0] for image in images.values())
-    image_pixels = sum(image.shape[0] * image.shape[1] * image.shape[2] for image in images.values())
+    pictures = list(images.values()) + [images["image" + name[4:]] for name in masks or {}]
+    image_count = sum(image.shape[0] for image in pictures)
+    image_pixels = sum(image.shape[0] * image.shape[1] * image.shape[2] for image in pictures)
     frame_share = max(2, (12 - image_count) // len(videos))
     pixel_share = max(0, 6 * 1024 * 1024 - image_pixels) // len(videos)
     counts = {}
@@ -113,7 +203,7 @@ def _video_frames(video, count, unique=False):
         yield timestamp, frames[0]
 
 
-def add_media(body, provider, prompt_idea, system_prompt, images=None, videos=None, audios=None, video_mode="auto", video_frame_count=0):
+def add_media(body, provider, prompt_idea, system_prompt, images=None, videos=None, audios=None, video_mode="auto", video_frame_count=0, masks=None):
     images = _connected(images, "image", 10)
     videos = _connected(videos, "video", 4)
     audios = _connected(audios, "audio", 6)
@@ -147,13 +237,9 @@ def add_media(body, provider, prompt_idea, system_prompt, images=None, videos=No
         ])
         ollama_images.append(data)
 
-    for name, image in images.items():
-        if image.ndim != 4 or image.shape[0] == 0:
-            raise ValueError(f"@{name} requires a nonempty IMAGE batch [B,H,W,C].")
-        for index, frame in enumerate(image):
-            label = f"@{name}" if image.shape[0] == 1 else f"@{name} image {index + 1}/{image.shape[0]}"
-            append_image(label, _image_data(frame))
-    frame_counts = _video_frame_counts(images, videos, video_frame_count, 2 if provider in ("Cerebras", "Groq") else 12) if videos and not native_video else {}
+    for label, frame in _image_frames(images, masks):
+        append_image(label, _image_data(frame))
+    frame_counts = _video_frame_counts(images, videos, video_frame_count, 2 if provider in ("Cerebras", "Groq") else 12, masks) if videos and not native_video else {}
     for name, video in videos.items():
         if native_video:
             parts.extend([

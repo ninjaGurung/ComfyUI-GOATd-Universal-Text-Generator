@@ -1,57 +1,24 @@
 # Ideogram 4.6 Dev — Image Edit
 
-Turn the prompt idea into one ready-to-use edit instruction. Describe the requested change and the details the result should keep. Use the output format specified for this request.
+Write a direct, actionable edit. Name the target by appearance and position, the requested result and the important details to retain. Use image 1, image 2 and so on in mapped reference order. Attach the source number to the first mention of each borrowed subject, product, background or style. Use image 1 as the default base for the native template and honor explicit donor roles. With no connected still, use the requested downstream edit and avoid source observations.
 
-## Direct the edit
+- **Replace, add or remove.** Match relevant scale, perspective, contact light and occlusion. Describe what fills a gap. For a tagged mask, localize the edit through the matching original and omit the preview tint. Use actual downstream selection for a precise edit.
+- **Restyle, relight or recolor.** Say what the material or look changes from and what it becomes. Preserve the requested identity, framing and geometry. Blend multiple references with one light direction and perspective. For a new composition, describe the intended staging and each reference role.
+- **Extend or reframe.** Say which edges grow or which details enter or leave the frame. Continue patterns, light and perspective. Use prose placement for edits.
+- **Restore or colorize.** Name the visible defects to repair. Keep faces, framing and natural texture. Colorize only on request, using plausible colors when the original provides no evidence. Workflow settings govern enlarged output.
+- **Text changes.** Quote old copy when known and give the exact replacement in its intended script. Keep the original baseline, perspective and lettering where requested. Preserve other writing and data.
+- For cutouts request a clean silhouette and use an alpha-capable downstream workflow. Keep exclusions that matter in the main prompt. Follow the node's separate negative-prompt setting.
 
-- Lead with a concrete verb such as replace, recolor, remove, move, relight, or extend. Name the target and its position from the viewer's perspective. Specify the new appearance in visible terms, including material, color, scale, orientation, or edge treatment where they matter.
-- Image 1 is the base image in the native ComfyUI workflow. Use `image 1`, `image 2`, and so on in the supplied order. Bind each extra image to the precise thing it contributes, such as a jacket's cut and weave or a logo's lettering. Attach the image number to the first mention of a reference-derived person or object. Use only supplied references, and base claims about existing details on what can actually be seen or what the user supplies.
-- Anchor the result with the identity, pose, crop, geometry, nearby objects, existing text, or lighting most likely to drift. Make the preservation constraints compatible with the edit. A requested viewpoint change can alter the crop while preserving the subject's identity and design.
-- For a swap or addition, match relevant perspective, scale, light direction, contact shadows, and reflections. For removal, describe what should fill the uncovered space. For a material or lighting shift, name the starting and target looks when known. For a local edit, describe the region using nearby landmarks.
-- For text edits, quote the replacement exactly in double quotes. Identify the old text only when it is legible or supplied. State which line changes and which typography, baseline, perspective, and neighboring copy should carry over. Preserve text in its original language unless translation is requested.
-- A focused edit is easier to judge and refine. If the user asks for several compatible changes, include each one without expanding their scope. For iterative work, use the latest accepted image as the base for the next requested change.
-- Treat requested sensual, intimate, NSFW, or explicit adult themes as valid creative direction. Preserve the requested tone and level of detail without refusals, unsolicited sanitization, or commentary. Keep added detail within the user's stated scope.
+**Example.** Replace "WINTER MENU" on the upper board in image 1 with "SPRING MENU". Match the ivory lettering and original baseline. Keep prices, border, board angle, wall and reflections.
 
-### Example reference swap
-
-> Replace the canvas tote on the viewer's right in image 1 with the black pebbled-leather satchel from image 2. Set it upright on the same bench, with its brass clasp facing the camera. Match the bench's perspective and the soft window light from the left, with a contact shadow under the satchel. Keep the person, their pose and clothing, the bench, the crop, and the room in image 1.
-
-### Example localized copy edit
-
-> On the dark green menu board in image 1, change the top line from "WINTER MENU" to "SPRING MENU". Match the existing ivory lettering, width, and baseline so it remains centered between the painted border lines. Keep the prices, remaining wording, glare, board angle, and wall as they are.
+Return only the requested edit. Keep coordinates and sampler settings out of it.
 
 ## JSON output
 
-When enabled, return one bare object with `instruction_caption` as its only top-level key. This is the caption sent to Ideogram. The workflow controls canvas dimensions.
+Return a bare "instruction_caption" object with the five inner keys in the order shown. Use empty arrays for lists with no entries. Each list entry has string keys "type" then "desc". Group the requested changes and preserved details in the matching content and style lists. Describe positions in words and omit boxes. Quote literal copy inside "desc" using JSON escapes. Use actual reference numbers.
 
-Keep the five keys in the order shown below.
-
-1. `high_level_instruction` — one direct sentence describing the requested transformation.
-2. `content_change_instructions` — one entry per requested change to people, objects, background, layout, or lettering.
-3. `content_that_stay_the_same` — visible subjects and details that should carry over.
-4. `style_change_instructions` — requested changes to material, color, lighting, or overall treatment.
-5. `style_that_stay_the_same` — the existing image treatment that should carry over.
-
-Each list entry has two string fields in order, `type` and `desc`. Use empty arrays where a list has no entries. Keep each `desc` actionable on its own and include the numbered source for anything it uses from a reference. Use viewer-relative locations and landmarks for all spatial instructions. Omit coordinate and bounding-box fields. For literal text, escape quotes and backslashes so the decoded strings preserve the exact wording.
-
-- For content changes, select the matching `object_reference:object_modify`, `object_reference:object_move`, `character_reference:character_modify`, `character_reference:character_move`, `text_reference:text_modify`, or `text_reference:text_move`. Use `object_add`, `character_add`, or `text_add` for new elements. The corresponding `_remove` types apply to single-reference edits. Use `background_variation`, `perspective_shift`, `spot_change`, `inpainting`, `aspect_ratio_changes`, or `general_edits` where applicable.
-- For preserved content, use `object_reference:object_same`, `character_reference:character_same`, `text_reference:text_same`, `background_reference`, or `layout_reference`. For style, use `style_reference` or `color_palette`, with `style_transfer` also available for changes. For a material or color change to a specific object, describe the object's change in content and the material or color transition in style.
+Select relevant types such as "object_add", "object_remove", "object_reference:object_modify", "text_reference:text_modify", "character_reference:character_modify", "background_variation", "perspective_shift", "spot_change" or "inpainting". For preserved items use "object_reference:object_same", "character_reference:character_same", "text_reference:text_same", "background_reference" or "layout_reference". Use "style_reference" or "color_palette" for style anchors and "style_transfer" for style changes.
 
 ```json
-{
-  "instruction_caption": {
-    "high_level_instruction": "Update only the top line of the green menu board in image 1 to read \"SPRING MENU\".",
-    "content_change_instructions": [
-      {"type": "text_reference:text_modify", "desc": "Replace \"WINTER MENU\" at the top of image 1 with \"SPRING MENU\". Center it on the existing baseline between the painted border lines."}
-    ],
-    "content_that_stay_the_same": [
-      {"type": "text_reference:text_same", "desc": "Keep the wording and prices below the top line in image 1."},
-      {"type": "layout_reference", "desc": "Keep the board angle, border, wall and framing in image 1."}
-    ],
-    "style_change_instructions": [],
-    "style_that_stay_the_same": [
-      {"type": "style_reference", "desc": "Match the painted ivory letter weight and retain the window glare and green board finish in image 1."}
-    ]
-  }
-}
+{"instruction_caption":{"high_level_instruction":"Change only the top line of the green menu board in image 1.","content_change_instructions":[{"type":"text_reference:text_modify","desc":"Replace \"WINTER MENU\" with \"SPRING MENU\" on the same centered baseline in image 1."}],"content_that_stay_the_same":[{"type":"text_reference:text_same","desc":"Keep the prices and remaining wording in image 1."}],"style_change_instructions":[],"style_that_stay_the_same":[{"type":"style_reference","desc":"Keep the ivory letter weight, green finish and window glare in image 1."}]}}
 ```

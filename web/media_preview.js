@@ -38,7 +38,7 @@ function mediaType(value) {
 }
 
 export function resolveMediaPreview(node, tag) {
-    const match = /^@(image|video|audio)(\d+)$/.exec(tag);
+    const match = /^@(image|mask|video|audio)(\d+)$/.exec(tag);
     const kind = match?.[1] ?? "image";
     const result = { kind, title: `${tag}: preview unavailable` };
     const index = match ? node.inputs?.findIndex((input) =>
@@ -62,7 +62,7 @@ export function resolveMediaPreview(node, tag) {
     }
     if (!source || source.type === "Reroute" || source.isSubgraphNode?.()) return result;
     result.title = `${tag}: ${source.title || source.type || kind}`;
-    if (kind === "audio") return result;
+    if (kind === "audio" || kind === "mask") return result;
 
     const vhs = source.widgets?.find((widget) => widget.name === "videopreview");
     const video = !vhs?.videoEl?.hidden && localURL(vhs?.videoEl?.currentSrc || vhs?.videoEl?.src);

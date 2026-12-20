@@ -7,7 +7,7 @@ import { webcrypto } from "node:crypto";
 function setup(crypto = webcrypto) {
     let extension;
     const source = readFileSync(new URL("../web/context.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
-    const context = { app: { registerExtension(value) { extension = value; } }, crypto, Event };
+    const context = { app: { registerExtension(value) { extension = value; } }, crypto, Event, queueMicrotask };
     vm.runInNewContext(source, context);
     const settings = { widgets: [{ name: "context_window", value: 0 }] };
     class Node {
@@ -15,6 +15,7 @@ function setup(crypto = webcrypto) {
             this.widgets = Object.entries({ prompt_idea: "Idea", system_prompt: "Keep", prompt_guide: "Guide", context_session: "", context_reset: 0 })
                 .map(([name, value]) => ({ name, value }));
             this.inputs = [{ name: "settings" }];
+            this.outputs = [{ name: "Positive prompt" }, { name: "info" }, { name: "Negative prompt" }];
             this.size = [560, 800];
             this.properties = { goat_generated_text: "Output" };
             this.graph = { _nodes: [this] };
@@ -23,6 +24,8 @@ function setup(crypto = webcrypto) {
             return this.addCustomWidget({ type, name, value, callback, options });
         }
         addCustomWidget(widget) { this.widgets.push(widget); return widget; }
+        addOutput(name, type) { this.outputs.push({ name, type }); }
+        removeOutput(index) { this.outputs.splice(index, 1); }
         getInputNode() { return settings; }
         computeSize() { return [560, this.widgets.reduce((height, widget) => height + (widget.computeSize?.()[1] ?? 24) + 4, 0)]; }
         setSize(size) { this.size = size; }
@@ -39,7 +42,7 @@ test("context controls only show with a positive limit and reserve footer after 
     const { node, settings, widget } = setup();
     node.onConfigure();
     assert.equal(widget("New context").hidden, true);
-    assert.match(widget("New context").tooltip, /clear prior turns, Prompt Idea, and Output; keep System Prompt and Prompt Guide/);
+    assert.match(widget("New context").tooltip, /clear prior turns, Prompt Idea, Output and Negative Prompt\. Keep System Prompt and Prompt Guide/);
     assert.equal(widget("context_session").hidden, true);
     assert.ok(widget("context_session").value);
     settings.widgets[0].value = 1024;
@@ -124,7 +127,7 @@ test("Nodes 2.0 context settings and connections update without foreground drawi
     assert.equal(widget("New context").hidden, false);
     assert.equal(widget("context_usage").hidden, false);
     node.getInputNode = () => null;
-    node.onConnectionsChange();
+    node.onConnectionsChange(1, 0, false, null, node.inputs[0]);
     assert.equal(widget("New context").hidden, true);
     assert.equal(widget("context_usage").hidden, true);
 });
@@ -134,7 +137,7 @@ test("restoring enabled memory preserves the saved node height", () => {
     settings.widgets[0].value = 8192;
     const savedHeight = node.size[1];
     app.configuringGraph = true;
-    node.onConnectionsChange();
+    node.onConnectionsChange(1, 0, false, null, node.inputs[0]);
     node.onConfigure();
     node.onAdded();
     app.configuringGraph = false;
@@ -142,6 +145,36 @@ test("restoring enabled memory preserves the saved node height", () => {
     assert.equal(node.size[1], savedHeight);
     assert.equal(widget("context_usage").hidden, false);
     settings.widgets[0].value = 0;
-    node.onConnectionsChange();
+    node.onConnectionsChange(1, 0, false, null, node.inputs[0]);
     assert.equal(node.size[1], savedHeight - 60);
+});
+
+test("negative preview follows rerouted settings with memory off and resets with context", () => {
+    const { node, settings, refresh, widget } = setup();
+    const area = { name: "negative_prompt", hidden: true, element: { style: {}, querySelector: () => null, dispatchEvent() {} },
+        options: { getMinHeight: () => 160 } };
+    node.widgets.push(area);
+    const toggle = { name: "negative_prompt", value: false };
+    settings.widgets.push(toggle);
+    node.getInputNode = () => ({ type: "Reroute", getInputNode: () => settings });
+    node.onAdded();
+    const height = node.size[1];
+    assert.deepEqual(node.outputs.map(({ name }) => name), ["Positive prompt", "info"]);
+    toggle.value = true;
+    refresh();
+    assert.equal(area.hidden, false);
+    assert.deepEqual(node.outputs.map(({ name }) => name), ["Positive prompt", "info", "Negative prompt"]);
+    assert.equal(area.element.style.display, "flex");
+    assert.equal(node.size[1], height + 164);
+    assert.equal(node.widgets.at(-1).name, "context_usage");
+    area.value = node.properties.goat_negative_prompt = "blur";
+    widget("New context").callback();
+    assert.equal(area.value, "");
+    assert.equal(node.properties.goat_negative_prompt, "");
+    node.getInputNode = () => null;
+    node.onConnectionsChange(1, 0, false, null, node.inputs[0]);
+    assert.equal(area.hidden, true);
+    assert.deepEqual(node.outputs.map(({ name }) => name), ["Positive prompt", "info"]);
+    assert.equal(area.element.style.display, "none");
+    assert.equal(node.size[1], height);
 });

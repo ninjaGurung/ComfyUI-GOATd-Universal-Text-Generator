@@ -46,6 +46,7 @@ guides_module = sys.modules[spec.name + ".prompt_guides"]
 class UniversalLLMTests(unittest.TestCase):
     def setUp(self):
         self.node = UniversalLLM()
+        self.enterContext(patch.object(Generator, "hidden", SimpleNamespace(prompt=None, unique_id="generator")))
         self.env = patch.dict(os.environ, {}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -90,6 +91,7 @@ class UniversalLLMTests(unittest.TestCase):
         self.assertEqual(self.node.generate(**inputs), ("A cinematic cabin.",))
         self.assertEqual(schema["required"]["prompt_idea"][0], "STRING")
         self.assertEqual(schema["required"]["system_prompt"][0], "STRING")
+        self.assertIn("both the mask and its matching image are connected", schema["required"]["system_prompt"][1]["default"])
 
     def test_extra_high_reasoning_effort(self):
         for node in (UniversalLLM, Settings):
@@ -619,7 +621,7 @@ class UniversalLLMTests(unittest.TestCase):
         schema = Generator.GET_SCHEMA()
         self.assertEqual(schema.display_name, "GOAT'd Text Generator 🐐")
         self.assertTrue(schema.is_output_node)
-        self.assertEqual([field.id for field in schema.inputs], ["prompt_idea", "system_prompt", "prompt_guide", "images", "videos", "audios", "clip", "settings", "context_session", "context_reset"])
+        self.assertEqual([field.id for field in schema.inputs], ["prompt_idea", "system_prompt", "prompt_guide", "images", "masks", "videos", "audios", "clip", "settings", "context_session", "context_reset", "layout_elements", "layout_width", "layout_height", "use_layout_aspect_ratio", "aspect_reference"])
         self.assertEqual(next(field for field in schema.inputs if field.id == "prompt_guide").default, "None")
         values = Settings.execute(provider="ComfyUI Local")[0]
         self.assertNotIn("prompt_idea", values)
@@ -627,7 +629,7 @@ class UniversalLLMTests(unittest.TestCase):
         output = Generator.execute("A cabin", "Return a prompt.", "None", values, clip=self.local_clip())
         self.assertEqual(output.result[0], "A local cabin.")
         self.assertEqual(json.loads(output.result[1])["provider"], "ComfyUI Local")
-        self.assertEqual(tuple(Generator.RETURN_NAMES), ("text", "info"))
+        self.assertEqual(tuple(Generator.RETURN_NAMES), ("Positive prompt", "info", "Negative prompt"))
         self.assertEqual(output.ui.as_dict(), {"text": ("A local cabin.",)})
         self.post.assert_not_called()
         self.assertTrue(math.isnan(Settings.fingerprint_inputs(force_regenerate=True)))
@@ -683,19 +685,18 @@ class UniversalLLMTests(unittest.TestCase):
         self.assertEqual(self.body()["messages"][0]["content"], local_system)
         self.assertTrue("Generation mode for this request: Ref2V (full-reference mode)." in local_system)
 
-    def test_image_guides_select_mode_from_connected_images(self):
-        for guide in ("Qwen Image 2.1", "FLUX.2 Klein 9B", "Krea 2"):
-            for references, expected in (((), "T2I"), (("audio1",), "T2I"), (("image1",), "I2I / Ref2I"), (("image2", "image10"), "I2I / Ref2I")):
-                with self.subTest(guide=guide, references=references):
-                    combined = guides_module.combine_system_prompt("Keep the requested four character-sheet panels.", guide, references)
-                    self.assertIn(f"Generation mode for this request: {expected}.", combined)
-                    resolved = combined.split("Generation mode for this request: ", 1)[1]
-                    if expected == "I2I / Ref2I":
-                        self.assertIn("explicitly name the source image", resolved)
-                        self.assertIn("not a standalone description", resolved)
-                    else:
-                        self.assertIn("Do not invent image references", resolved)
-                    self.assertIn("Do not output mode labels, guide headings, or rule explanations", resolved)
+    def test_krea_guide_selects_mode_from_connected_images(self):
+        for references, expected in (((), "T2I"), (("audio1",), "T2I"), (("image1",), "I2I / Ref2I"), (("image2", "image10"), "I2I / Ref2I")):
+            with self.subTest(references=references):
+                combined = guides_module.combine_system_prompt("Keep the requested four character-sheet panels.", "Krea 2", references)
+                self.assertIn(f"Generation mode for this request: {expected}.", combined)
+                resolved = combined.split("Generation mode for this request: ", 1)[1]
+                if expected == "I2I / Ref2I":
+                    self.assertIn("explicitly name the source image", resolved)
+                    self.assertIn("not a standalone description", resolved)
+                else:
+                    self.assertIn("Do not invent image references", resolved)
+                self.assertIn("Do not output mode labels, guide headings, or rule explanations", resolved)
 
     def test_video_guides_select_reference_mode_for_any_connected_media(self):
         for guide in ("Seedance 2.0", "Seedance 2.5", "Wan 3.0"):
@@ -758,7 +759,7 @@ class UniversalLLMTests(unittest.TestCase):
         expected = ["provider", "model", "prompt_idea", "system_prompt", "api_key", "api_key_env", "base_url", "thinking", "reasoning_effort", "max_output_tokens", "context_window", "temperature", "top_p", "top_k", "min_p", "repetition_penalty", "frequency_penalty", "presence_penalty", "seed", "stop_sequences", "timeout_seconds", "force_regenerate"]
         self.assertEqual([field.id for field in schema.inputs[:len(expected)]], expected)
         self.assertEqual(schema.node_id, "UniversalLLM")
-        for name, prefix, maximum, kind in (("images", "image", 10, "IMAGE"), ("videos", "video", 4, "VIDEO"), ("audios", "audio", 6, "AUDIO")):
+        for name, prefix, maximum, kind in (("images", "image", 10, "IMAGE"), ("masks", "mask", 10, "MASK"), ("videos", "video", 4, "VIDEO"), ("audios", "audio", 6, "AUDIO")):
             with self.subTest(group=name):
                 field = next(item for item in schema.inputs if item.id == name)
                 self.assertIsInstance(field, io.Autogrow.Input)
@@ -783,10 +784,90 @@ class UniversalLLMTests(unittest.TestCase):
         live = {"provider": "OpenRouter", "model": "test/model", "prompt_idea": "A cabin", "system_prompt": "Return a prompt.", "api_key": "test-secret"}
         _, _, data = _io.get_finalized_class_inputs(UniversalLLM.INPUT_TYPES(), live)
         nested = _io.build_nested_inputs(live, data)
-        for name in ("images", "videos", "audios"):
+        for name in ("images", "masks", "videos", "audios"):
             self.assertEqual(nested[name], {})
         self.assertEqual(UniversalLLM.EXECUTE_NORMALIZED(**nested).result, ("A cinematic cabin.",))
         self.assertEqual(self.body()["messages"][-1]["content"], "A cabin")
+
+    def test_mask_schema_pixels_and_original_order(self):
+        image = torch.tensor([1., 0., 0.]).expand(1, 1, 3, 3)
+        live = dict(provider="OpenRouter", model="test/model", api_key="test-secret", prompt_idea="Edit @mask10 and @mask10", system_prompt="")
+        live.update({"images.image10": image, "images.image1": image, "masks.mask10": torch.tensor([[0., 0.5, 1.]])})
+        inputs, _, data = _io.get_finalized_class_inputs(UniversalLLM.INPUT_TYPES(), live)
+        self.assertEqual(inputs["optional"]["masks.mask10"][0], "MASK")
+        UniversalLLM.EXECUTE_NORMALIZED(**_io.build_nested_inputs(live, data))
+        system, user = self.body()["messages"]
+        self.assertIn("masked area", system["content"])
+        parts = user["content"]
+        self.assertEqual([part["text"] for part in parts[1::2]], ["@image1", "@image10", "@mask10 on @image10 (red highlight, bounds 33.3% to 100.0% from left, 0.0% to 100.0% from top)"])
+        png = base64.b64decode(parts[-1]["image_url"]["url"].split(",", 1)[1])
+        with Image.open(BytesIO(png)) as preview:
+            left, center, right = [preview.getpixel((x, 0)) for x in range(3)]
+            self.assertEqual(left[0], left[1])
+            self.assertLess(left[0], center[0])
+            self.assertLess(center[0], right[0])
+            self.assertLess(right[1], center[1])
+        self.assertTrue(torch.equal(image[0, 0, 0], torch.tensor([1., 0., 0.])))
+
+    def test_mask_preview_marks_transparent_pixels(self):
+        image = torch.zeros(1, 1, 2, 4)
+        self.generate(prompt_idea="@mask1", images={"image1": image}, masks={"mask1": torch.tensor([[1., 0.]])})
+        data = self.body()["messages"][-1]["content"][-1]["image_url"]["url"]
+        with Image.open(BytesIO(base64.b64decode(data.split(",", 1)[1]))) as preview:
+            self.assertEqual(preview.getpixel((0, 0))[3], 255)
+            self.assertEqual(preview.getpixel((1, 0))[3], 0)
+        self.assertFalse(image.any())
+
+    def test_unused_masks_never_change_request(self):
+        images = {"image1": torch.ones(1, 2, 2, 3)}
+        idea = "a@mask1 @@mask1 @mask1word"
+        self.generate(prompt_idea=idea, images=images)
+        original = self.body()
+        self.generate(prompt_idea=idea, images=images, masks={"mask1": object(), "mask2": object()})
+        self.assertEqual(self.body(), original)
+
+    def test_local_mask_pairing_and_guide_isolation(self):
+        clip = self.local_clip()
+        settings = Settings.execute(provider="ComfyUI Local")[0]
+        image = torch.ones(2, 2, 3, 3)
+        options = dict(clip=clip, images={"image2": image}, masks={"mask2": torch.tensor([[[0.]], [[1.]]]).expand(2, 2, 3)})
+        with patch.object(node_module, "combine_system_prompt", return_value="Guide example @mask2"):
+            Generator.execute("A cabin", "", "None", settings, **options)
+        self.assertEqual(len(clip.tokenize.call_args.kwargs["images"]), 2)
+        Generator.execute("A cabin", "Focus on @mask2", "None", settings, **options)
+        prompt = clip.tokenize.call_args.args[0]
+        self.assertIn("@mask2 on @image2 image 1/2 (empty mask)", prompt)
+        self.assertIn("@mask2 on @image2 image 2/2 (red highlight, bounds", prompt)
+        frames = clip.tokenize.call_args.kwargs["image"]
+        self.assertEqual(frames.shape, (4, 2, 3, 3))
+        self.assertTrue(torch.equal(frames[2], image[0]))
+        self.assertTrue((frames[3, ..., 1] < 1).all())
+        options["masks"]["mask2"] = torch.ones(1, 2, 3)
+        Generator.execute("Edit @mask2", "", "None", settings, **options)
+        frames = clip.tokenize.call_args.kwargs["image"]
+        self.assertTrue(torch.equal(frames[2], frames[3]))
+
+    def test_mask_location_distinguishes_offsets(self):
+        mask = torch.zeros(384, 512)
+        mask[112:272, 56:216] = 1
+        for weight, side, bounds in ((mask, "left", "10.9% to 42.2%"), (mask.flip(1), "right", "57.8% to 89.1%")):
+            self.generate(prompt_idea="Edit @mask1", images={"image1": torch.zeros(1, 384, 512, 3)}, masks={"mask1": weight})
+            parts = self.body()["messages"][-1]["content"]
+            self.assertEqual(parts[0]["text"], f"Edit the masked area on the {side} half (@mask1)")
+            self.assertIn(f"{side} half, bounds {bounds}", parts[3]["text"])
+
+    def test_load_image_empty_mask_has_no_location(self):
+        self.generate(prompt_idea="@mask1", images={"image1": torch.ones(1, 2, 3, 3)}, masks={"mask1": torch.zeros(1, 64, 64)})
+        self.assertIn("(empty mask)", self.body()["messages"][-1]["content"][3]["text"])
+
+    def test_invalid_mask_pairs_fail_before_post(self):
+        images = {"image1": torch.ones(1, 2, 2, 3)}
+        for mask, error in ((None, "no connected mask"), (torch.ones(2, 2, 2), "one per"), (torch.empty(0, 2), "nonempty"), (torch.ones(1, 1), "MaskComposite")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.generate(prompt_idea="@mask1", images=images, masks={"mask1": mask})
+        with self.assertRaisesRegex(ValueError, "matching @image2"):
+            self.generate(prompt_idea="@mask2", images=images, masks={"mask2": torch.ones(2, 2)})
+        self.post.assert_not_called()
 
     def test_complete_image_batches_and_numeric_order(self):
         red = torch.tensor([1.0, 0.0, 0.0]).expand(2, 2, 3)
@@ -1203,6 +1284,76 @@ class UniversalLLMTests(unittest.TestCase):
         combine.assert_called_once_with("System", "None", reference_names=("image1", "video1", "audio1"), json_output=False)
         self.assertEqual(generate.call_args.kwargs["system_prompt"], "Combined system")
         self.assertEqual(result[0], "A cabin")
+
+    def test_connected_layout_reaches_provider_and_compiles_moss_prompt(self):
+        settings = Settings.execute(provider="OpenRouter", model="test-model", api_key="test-key", negative_prompt=True)[0]
+        self.response.json.return_value = {"choices": [{"message": {"content": json.dumps({
+            "caption": "A night ferry poster with graphic ink textures.",
+            "elements": [{"desc": "Bold cream condensed lettering.", "text": "Provider rewrite"}, {"desc": "Orange ferry."}],
+            "negative_prompt": "blur",
+        })}}]}
+        elements = [
+            {"type": "text", "bbox": [125, 250, 250, 750], "text": "@mask1 · NIGHT FERRY", "desc": "Title"},
+            {"type": "obj", "bbox": [500, 125, 875, 875], "desc": "Ferry"},
+        ]
+
+        result = Generator.execute("A night ferry poster.", "System", "MOSS Image", settings,
+                                   layout_elements=elements, layout_width=1536, layout_height=1024)
+
+        body = self.post.call_args.kwargs["json"]
+        system = body["messages"][0]["content"]
+        self.assertIn('"bbox": [125, 250, 250, 750]', system)
+        self.assertIn("@mask1 · NIGHT FERRY", system)
+        self.assertIn("1536 by 1024", system)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        prompt = json.loads(result[0])
+        self.assertEqual(prompt["bbox_coord_space"], "abs_centralized")
+        self.assertEqual(prompt["items"][0], {
+            "label": "text", "caption": "Bold cream condensed lettering.", "text": "@mask1 · NIGHT FERRY",
+            "bbox": [-384, -384, -256, 384],
+        })
+        self.assertEqual(prompt["items"][1]["bbox"], [0, -576, 384, 576])
+        self.assertEqual(result.ui["negative_prompt"], ["blur"])
+
+    def test_connected_layout_supports_flux_ideogram_and_generic_guides(self):
+        elements = [{"type": "text", "bbox": [100, 200, 300, 800], "text": "", "desc": "Title", "color_palette": ["#fefefe"]}]
+        for guide, json_output in (("FLUX 3 Image Klein", False), ("FLUX 3 Image Klein", True), ("Ideogram 4.6", False), ("None", False)):
+            with self.subTest(guide=guide, json_output=json_output):
+                settings = Settings.execute(provider="ComfyUI Local", json_output=json_output)[0]
+                caption = 'A white title "NIGHT FERRY" <layout_1> sits above the harbor.'
+                answer = json.dumps({"caption": caption, "background": "A dark harbor",
+                                     "elements": [{"desc": "Condensed white lettering", "text": "NIGHT FERRY"}]})
+                if guide == "None":
+                    answer = "Place NIGHT FERRY near the top of the image."
+                with patch.object(node_module, "generate_local", return_value=answer) as generate:
+                    result = Generator.execute("Use the title NIGHT FERRY.", "System", guide, settings, layout_elements=elements)
+                self.assertIn('"desc": "Title"', generate.call_args.args[2])
+                if guide == "FLUX 3 Image Klein":
+                    prompt = json.loads(result[0])["prompt"] if json_output else result[0]
+                    self.assertTrue(prompt.startswith(caption))
+                    box = json.loads(prompt[prompt.index("["):])[0]
+                    self.assertEqual(box["bbox"], [100, 200, 300, 800])
+                    self.assertIn('"NIGHT FERRY"', box["desc"])
+                elif guide == "Ideogram 4.6":
+                    element = json.loads(result[0])["compositional_deconstruction"]["elements"][0]
+                    self.assertEqual(tuple(element), ("type", "bbox", "text", "desc", "color_palette"))
+                    self.assertEqual(element["bbox"], [100, 200, 300, 800])
+                    self.assertEqual(element["text"], "NIGHT FERRY")
+                    self.assertEqual(element["color_palette"], ["#FEFEFE"])
+                else:
+                    self.assertEqual(result[0], answer)
+
+    def test_empty_layout_uses_the_normal_prompt_and_invalid_boxes_fail_before_generation(self):
+        settings = Settings.execute(provider="ComfyUI Local")[0]
+        with patch.object(UniversalLLM, "generate", return_value=("A cabin",)) as generate:
+            result = Generator.execute("Cabin", "System", "None", settings, layout_elements=[])
+            self.assertEqual(result[0], "A cabin")
+            self.assertEqual(generate.call_args.kwargs["system_prompt"], "System")
+            generate.reset_mock()
+            with self.assertRaisesRegex(ValueError, "positive-area"):
+                Generator.execute("Cabin", "System", "MOSS Image", settings,
+                                  layout_elements=[{"type": "obj", "bbox": [50, 50, 50, 100]}])
+            generate.assert_not_called()
 
     def test_fibo_guide_uses_the_settings_output_format(self):
         for enabled in (False, True):

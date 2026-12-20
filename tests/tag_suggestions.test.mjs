@@ -57,7 +57,7 @@ function setup(value = "", active = true) {
         Event, window: document.defaultView, document,
         getComputedStyle: () => style,
         ResizeObserver: class { observe() {} disconnect() { disconnected = true; } },
-        resolveMediaPreview: (_node, tag) => descriptors.get(tag) ?? { kind: tag.match(/^@(image|video|audio)/)[1], title: tag, url: `/view?filename=${tag.slice(1)}` },
+        resolveMediaPreview: (_node, tag) => descriptors.get(tag) ?? { kind: tag.match(/^@(image|mask|video|audio)/)[1], title: tag, url: `/view?filename=${tag.slice(1)}` },
         createMediaPreview: (_doc, descriptor, size) => {
             const element = document.createElement("span");
             element.setAttribute("data-preview", descriptor.kind);
@@ -92,6 +92,22 @@ test("tag and caret mirrors keep fractional widths when a scrollbar takes space"
     ui.sync();
     assert.equal(children[3].children[0].style.width, "200.875px");
     ui.remove();
+});
+
+test("mask suggestions require a connected matching image and follow that image", () => {
+    const ui = setup();
+    for (const name of ["masks.mask1", "masks.mask3"]) {
+        ui.node.inputs.push({ name });
+        ui.connected.add(name);
+    }
+    ui.type("@");
+    assert.deepEqual(ui.role("option").map((item) => item.textContent), ["@image1", "@mask1", "@image2", "@video1", "@audio1"]);
+    ui.type("@ma");
+    assert.deepEqual(ui.role("option").map((item) => item.textContent), ["@mask1"]);
+    ui.type("@mask1 @mask3");
+    const labels = ui.role("button").map((item) => item.getAttribute("aria-label"));
+    assert.ok(labels.includes("@mask1, connected. Replace reference"));
+    assert.ok(labels.includes("@mask3, not connected. Replace reference"));
 });
 
 test("autocomplete filters image, video and audio prefixes and renders matching thumbnails", () => {

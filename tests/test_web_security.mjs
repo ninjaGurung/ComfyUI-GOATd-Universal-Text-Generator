@@ -14,8 +14,9 @@ const context = vm.createContext({
     } },
 });
 const source = await readFile(new URL("../web/security.js", import.meta.url), "utf8");
+const dialogs = new vm.SourceTextModule(await readFile(new URL("../web/dialogs.js", import.meta.url), "utf8"), { context });
 const module = new vm.SourceTextModule(source, { context });
-await module.link((specifier) => new vm.SourceTextModule(
+await module.link((specifier) => specifier === "./dialogs.js" ? dialogs : new vm.SourceTextModule(
     specifier.endsWith("app.js") ? "export const app = globalThis.app" : "export const api = globalThis.api", { context },
 ));
 await module.evaluate();
@@ -52,7 +53,7 @@ assert.equal(requests.every(({ path }) => path === "/goat/credentials"), true);
 assert.equal(requests.every(({ options }) => options.headers["X-GOAT-Request"] === "1"), true);
 
 const settings = new vm.SourceTextModule(await readFile(new URL("../web/settings.js", import.meta.url), "utf8"), { context });
-await settings.link((specifier) => specifier === "./security.js" ? module : new vm.SourceTextModule(
+await settings.link((specifier) => specifier === "./security.js" ? module : specifier === "./dialogs.js" ? dialogs : new vm.SourceTextModule(
     specifier === "./context.js" ? "export function refreshContextControls() {}" : "export const app = globalThis.app", { context },
 ));
 await settings.evaluate();

@@ -10,8 +10,8 @@ function createSession() {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function contextLimit(node) {
-    if (!node.graph) return 0;
+function settingsWidgets(node) {
+    if (!node.graph) return [];
     const slot = node.inputs?.findIndex((input) => input.name === "settings") ?? -1;
     let settings = slot < 0 ? null : node.getInputNode(slot);
     const seen = new Set();
@@ -19,7 +19,7 @@ function contextLimit(node) {
         seen.add(settings);
         settings = settings.getInputNode(0);
     }
-    return Number(settings?.widgets?.find((widget) => widget.name === "context_window")?.value ?? 0);
+    return settings?.widgets ?? [];
 }
 
 function ensureSession(node) {
@@ -35,15 +35,31 @@ function updateLayout(node, resize = true) {
         node.widgets.splice(node.widgets.indexOf(state.footer), 1);
         node.widgets.push(state.footer);
     }
-    const limit = contextLimit(node);
-    if (state.limit === limit) return;
+    const settings = settingsWidgets(node);
+    const limit = Number(settings.find((widget) => widget.name === "context_window")?.value ?? 0);
+    const negative = node.widgets.find((widget) => widget.name === "negative_prompt");
+    const showNegative = settings.find((widget) => widget.name === "negative_prompt")?.value === true;
+    if (node.graph && !app.configuringGraph) {
+        // Keep the original two slot indices stable for existing workflows.
+        const slot = node.outputs.findIndex((output) => output.name === "Negative prompt");
+        if (showNegative && slot < 0) node.addOutput("Negative prompt", "STRING");
+        else if (!showNegative && slot >= 0) node.removeOutput(slot);
+    }
+    let delta = 0;
+    if (negative && negative.hidden === showNegative) {
+        negative.hidden = !showNegative;
+        negative.element.style.display = showNegative ? "flex" : "none";
+        delta = (negative.options.getMinHeight() + 4) * (showNegative ? 1 : -1);
+    }
+    if (state.limit === limit && !delta) return;
     const wasEnabled = state.limit > 0;
     state.limit = limit;
     if (!(limit > 0)) state.used = 0;
     for (const widget of [state.resetSpacing, state.resetButton, state.footer]) widget.hidden = !(limit > 0);
-    if (wasEnabled !== (limit > 0) && resize && !app.configuringGraph) {
+    if (wasEnabled !== (limit > 0)) delta += limit > 0 ? 60 : -60;
+    if (delta && resize && !app.configuringGraph) {
         const minimum = node.computeSize();
-        const height = node.size[1] + (limit > 0 ? 60 : -60);
+        const height = node.size[1] + delta;
         node.setSize([Math.max(node.size[0], minimum[0]), Math.max(minimum[1], height)]);
     }
     state.footer.callback?.();
@@ -81,7 +97,7 @@ function drawUsage(ctx, node, width, y, height) {
 function newContext(node) {
     const state = node[stateKey];
     state.reset.value = Number(state.reset.value || 0) + 1;
-    for (const name of ["prompt_idea", "generated_text"]) {
+    for (const name of ["prompt_idea", "generated_text", "negative_prompt"]) {
         const widget = node.widgets.find((item) => item.name === name);
         if (!widget) continue;
         widget.value = "";
@@ -89,6 +105,7 @@ function newContext(node) {
     }
     node.properties ??= {};
     node.properties.goat_generated_text = "";
+    node.properties.goat_negative_prompt = "";
     state.used = 0;
     state.footer.callback?.();
     node.setDirtyCanvas(true, true);
@@ -119,7 +136,7 @@ app.registerExtension({
             });
             state.resetButton = this.addWidget("button", "New context", null, () => newContext(this), { serialize: false });
             state.resetButton.serialize = false;
-            state.resetButton.tooltip = "Start a new context: clear prior turns, Prompt Idea, and Output; keep System Prompt and Prompt Guide. Available when context_window is above 0.";
+            state.resetButton.tooltip = "Start a new context: clear prior turns, Prompt Idea, Output and Negative Prompt. Keep System Prompt and Prompt Guide. Available when context_window is above 0.";
             state.resetButton.computeSize = () => [0, state.limit > 0 ? 24 : -4];
             state.resetButton.hidden = true;
             state.footer = this.addCustomWidget({
@@ -139,7 +156,9 @@ app.registerExtension({
             const state = this[stateKey];
             if (state) {
                 ensureSession(this);
-                updateLayout(this, false);
+                // Settings widgets and output links may still be restoring.
+                if (app.configuringGraph) queueMicrotask(() => updateLayout(this, false));
+                else updateLayout(this, false);
             }
             return result;
         };
@@ -151,9 +170,9 @@ app.registerExtension({
             return result;
         };
         const connectionsChanged = nodeType.prototype.onConnectionsChange;
-        nodeType.prototype.onConnectionsChange = function () {
+        nodeType.prototype.onConnectionsChange = function (type, slot, connected, link, input) {
             const result = connectionsChanged?.apply(this, arguments);
-            updateLayout(this);
+            if (input?.name === "settings") updateLayout(this);
             return result;
         };
         const executed = nodeType.prototype.onExecuted;

@@ -22,10 +22,18 @@ for class_name, method_name in (("UniversalLLM", "generate"), ("GOATUniversalTex
 
 class GenerationInfoTests(unittest.TestCase):
     def setUp(self):
-        self.settings = dict(provider="OpenAI-compatible", model="test/model", base_url="", api_key="private-api-key", api_key_env="PRIVATE_KEY_ENV", context_window=0, max_output_tokens=1024, thinking="disabled", reasoning_effort="auto", temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=42, json_output=False, unload_model=False)
+        self.settings = dict(provider="OpenAI-compatible", model="test/model", base_url="", api_key="private-api-key", api_key_env="PRIVATE_KEY_ENV", context_window=0, max_output_tokens=1024, thinking="disabled", reasoning_effort="auto", temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=42, json_output=False, unload_model=False, negative_prompt=False)
         fields = [SimpleNamespace(id=key, default=value) for key, value in self.settings.items()]
         namespace["GOATTextGeneratorSettings"] = SimpleNamespace(define_schema=lambda: SimpleNamespace(inputs=fields))
         namespace["combine_system_prompt"] = lambda system, guide, reference_names, **kwargs: system
+        namespace["validate_guide_json"] = guides.validate_guide_json
+        namespace["validate_guide_plain_text"] = guides.validate_guide_plain_text
+        namespace["split_negative_prompt"] = guides.split_negative_prompt
+        namespace["finalize_image_prompt"] = guides.finalize_image_prompt
+        namespace["NATIVE_LAYOUT_GUIDES"] = guides.NATIVE_LAYOUT_GUIDES
+        namespace["normalize_layout_elements"] = guides.normalize_layout_elements
+        namespace["layout_instructions"] = guides.layout_instructions
+        namespace["format_layout_prompt"] = guides.format_layout_prompt
         namespace["_CONTEXT_MEMORY"] = namespace["_ConversationMemory"]()
         namespace["UniversalLLM"] = SimpleNamespace(generate=lambda **kwargs: namespace["generate"](None, **kwargs))
         namespace["io"] = SimpleNamespace(NodeOutput=lambda *values, ui: SimpleNamespace(result=values, ui=ui))
@@ -50,7 +58,8 @@ class GenerationInfoTests(unittest.TestCase):
         output = self.execute()
         self.assertEqual(output.result[0], "generated output")
         self.assertEqual(output.ui, {"text": ("generated output",)})
-        self.assertEqual(len(output.result), 2)
+        self.assertEqual(len(output.result), 3)
+        self.assertEqual(output.result[2], "")
         info = json.loads(output.result[1])
         self.assertEqual(info["provider"], "OpenAI-compatible")
         self.assertEqual(info["model"], "test/model")
@@ -59,6 +68,50 @@ class GenerationInfoTests(unittest.TestCase):
         self.assertEqual(info["output_chars"], len(output.result[0]))
         self.assertGreaterEqual(info["elapsed_seconds"], 0)
 
+    def test_negative_prompt_json_preserves_guide_fields_in_one_request(self):
+        self.settings.update(negative_prompt=True, json_output=True, context_window=8192)
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        primary = {"expanded_caption": "A cabin.", "aspect_ratio": "4:3"}
+        answer = json.dumps({**primary, "negative_prompt": "fog, power lines"})
+        self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+        result = self.execute(prompt_guide="MiniMax H3 - Image")
+        self.post.assert_called_once()
+        body = self.post.call_args.kwargs["json"]
+        self.assertIn('"negative_prompt"', body["messages"][0]["content"])
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        self.assertEqual(json.loads(result.result[0]), primary)
+        self.assertEqual(result.ui["text"], [result.result[0]])
+        self.assertEqual(result.ui["negative_prompt"], ["fog, power lines"])
+        self.assertEqual(result.result[2], "fog, power lines")
+        self.assertIn("context_usage", result.ui)
+        self.assertNotIn("fog, power lines", result.result[1])
+
+    def test_negative_prompt_local_plain_text_in_one_generation(self):
+        self.settings.update(provider="ComfyUI Local", negative_prompt=True)
+        local = namespace["generate_local"]
+        local.return_value = "A sign reading Negative prompt: here.\r\n\r\nNegative prompt: crowds, glare"
+        result = self.execute(clip=object())
+        local.assert_called_once()
+        self.assertIn("Negative prompt: ", local.call_args.args[2])
+        self.assertEqual(result.ui, {"text": ["A sign reading Negative prompt: here."], "negative_prompt": ["crowds, glare"]})
+        self.assertEqual(result.result[0], "A sign reading Negative prompt: here.")
+        self.assertEqual(result.result[2], "crowds, glare")
+        self.post.assert_not_called()
+
+    def test_negative_prompt_rejects_missing_empty_or_ambiguous_sections(self):
+        for answer in ("A cabin", "A cabin\nNegative prompt: ", "Negative prompt: fog",
+                       "A cabin\nNegative prompt: fog\nNegative prompt: glare",
+                       '{"prompt":"A cabin"}', '{"negative_prompt":"fog"}',
+                       '{"prompt":"A cabin","negative_prompt":[]}',
+                       '{"prompt":"A cabin","negative_prompt":"fog","negative_prompt":"glare"}'):
+            with self.subTest(answer=answer), self.assertRaises(RuntimeError):
+                guides.split_negative_prompt(answer, answer.startswith("{"))
+
+    def test_old_settings_keep_single_generation(self):
+        del self.settings["negative_prompt"]
+        self.assertNotIn("negative_prompt", self.execute().ui)
+        self.post.assert_called_once()
+
     def test_actual_provider_usage_and_finish_reason_are_reported(self):
         info = json.loads(self.execute().result[1])
         self.assertEqual(info["provider_usage"], {"input_tokens": 123, "output_tokens": 45, "total_tokens": 168, "cached_input_tokens": 10, "reasoning_tokens": 5})
@@ -66,13 +119,12 @@ class GenerationInfoTests(unittest.TestCase):
 
     def test_minimax_h3_image_edit_uses_settings_format_and_connected_image_ratio(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt
-        namespace["validate_guide_json"] = guides.validate_guide_json
         for enabled in (False, True):
             with self.subTest(json_output=enabled):
                 self.settings["json_output"] = enabled
                 answer = '{"expanded_caption":"The target image shows a cabin.","target_aspect_ratio":"7:5"}' if enabled else "The target image shows a cabin."
                 self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
-                result = self.execute(prompt_guide="MiniMax H3 - Image Edit", images={"image2": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3))})
+                result = self.execute(prompt_guide="MiniMax H3 - Image", images={"image2": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3))})
                 body = self.post.call_args.kwargs["json"]
                 system = body["messages"][0]["content"]
                 self.assertEqual(result.result[0], answer)
@@ -80,47 +132,318 @@ class GenerationInfoTests(unittest.TestCase):
                 self.assertEqual('"target_aspect_ratio"' in system, enabled)
                 self.assertEqual("response_format" in body, enabled)
 
-    def test_ideogram_guides_use_the_native_json_example_only_when_enabled(self):
+    def test_still_image_guides_follow_prompt_idea_and_order_still_images(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt
-        namespace["validate_guide_json"] = guides.validate_guide_json
-        namespace["validate_ideogram_plain_text"] = guides.validate_ideogram_plain_text
         images = {
             "image10": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
             "image2": SimpleNamespace(ndim=4, shape=(2, 5, 7, 3)),
         }
-        for suffix, keys in (
-            ("T2I", ["high_level_description", "style_description", "compositional_deconstruction"]),
-            ("Image Edit", ["instruction_caption"]),
-        ):
-            with self.subTest(guide=suffix):
-                guide = f"Ideogram 4.6 - {suffix}"
-                self.assertIn(guide, guides.get_guide_options())
-                structured = guides.combine_system_prompt("", guide, json_output=True)
-                example = structured.split("```json\n", 1)[1].split("\n```", 1)[0]
-                self.assertEqual(list(json.loads(example)), keys)
-                for enabled in (False, True):
-                    self.settings["json_output"] = enabled
-                    answer = example if enabled else 'Render the sign with the words "SPRING MENU".'
-                    self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
-                    result = self.execute(prompt_guide=guide, images=images)
-                    body = self.post.call_args.kwargs["json"]
-                    system = body["messages"][0]["content"]
-                    self.assertEqual(result.result[0], answer)
-                    self.assertEqual("response_format" in body, enabled)
-                    self.assertEqual("## JSON output" in system, enabled)
-                    for key in keys:
-                        self.assertEqual(key in system, enabled)
-                    if suffix == "Image Edit":
-                        self.assertIn("@image2 image 1/2 corresponds to image 1.", system)
-                        self.assertIn("@image2 image 2/2 corresponds to image 2.", system)
-                        self.assertIn("@image10 corresponds to image 3.", system)
-                    else:
-                        self.assertNotIn("@image2", system)
+        for guide in ("SenseNova U1.6", "Qwen Image 2.1", "FLUX 3 Image Klein", "Nano Banana 3", "GPT Image 2.6"):
+            with self.subTest(guide=guide):
+                self.assertEqual(guides.get_guide_options().count(guide), 1)
                 self.settings["json_output"] = False
-                for unexpected in (example, f"```json\n{example}\n```"):
-                    self.response.json.return_value = {"choices": [{"message": {"content": unexpected}}]}
-                    with self.assertRaisesRegex(RuntimeError, "JSON output was disabled"):
-                        self.execute(prompt_guide=guide, images=images)
+                self.response.json.return_value = {"choices": [{"message": {"content": "Three pears."}}]}
+                self.execute(prompt_guide=guide, prompt_idea="Three pears", videos={"video1": object()})
+                system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                self.assertIn("T2I by default", system)
+                self.assertNotIn("@image", system)
+                self.assertNotIn("video1", system)
+                self.assertNotIn("JSON output is enabled", system)
+
+                self.settings["json_output"] = True
+                answer = '{"prompt":"Use the third image as the base."}'
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                idea = "Use @image10 as the base and borrow the palette from @image2."
+                result = self.execute(prompt_guide=guide, prompt_idea=idea, images=images)
+                messages = self.post.call_args.kwargs["json"]["messages"]
+                system = messages[0]["content"]
+                self.assertEqual(messages[-1]["content"], idea)
+                self.assertIn("@image2 image 1/2 corresponds to image 1.", system)
+                self.assertIn("@image2 image 2/2 corresponds to image 2.", system)
+                self.assertIn("@image10 corresponds to image 3.", system)
+                self.assertNotIn("@imageN corresponds to <imageN>", system)
+                self.assertIn("standalone prompt", system)
+                self.assertIn('single "prompt" string', system)
+                self.assertNotIn("T2I by default", system)
+                self.assertEqual(result.result[0], answer)
+
+    def test_flux2_klein_uses_transport_order_and_opt_in_structured_output(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        guide = "FLUX.2 Klein 9B"
+        images = {
+            "image10": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
+            "image2": SimpleNamespace(ndim=4, shape=(2, 5, 7, 3)),
+        }
+        for use_json, answer in (
+            (False, "Place the cup from the first image on the table in the third image."),
+            (True, '{"instruction":"Place the cup from the first image on the table in the third image.","preserve":"Keep the table and crop."}'),
+        ):
+            with self.subTest(json_output=use_json):
+                self.settings["json_output"] = use_json
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                idea = "Put the cup from the first member of @image2 on the table in @image10."
+                if use_json:
+                    idea += " Return structured JSON."
+                result = self.execute(prompt_idea=idea, prompt_guide=guide, images=images)
+                system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                self.assertIn("@image2 image 1/2 corresponds to image 1.", system)
+                self.assertIn("@image2 image 2/2 corresponds to image 2.", system)
+                self.assertIn("@image10 corresponds to image 3.", system)
+                self.assertIn("standalone prompt", system)
+                self.assertNotIn("@imageN corresponds to image N", system)
+                self.assertEqual("## Optional structured JSON" in system, use_json)
+                self.assertEqual(result.result[0], answer)
+
+        self.settings["json_output"] = False
+        self.response.json.return_value = {"choices": [{"message": {"content": "A watercolor of a harbor."}}]}
+        self.execute(prompt_guide=guide, videos={"video1": object()})
+        system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("T2I by default", system)
+        self.assertNotIn("video1", system)
+
+    def test_image_guides_require_one_nonempty_json_prompt(self):
+        self.settings["json_output"] = True
+        for guide in ("SenseNova U1.6", "FLUX 3 Image Klein", "Nano Banana 3", "GPT Image 2.6"):
+            for answer in ('{}', '{"prompt":null}', '{"prompt":42}', '{"prompt":[]}', '{"prompt":"  "}',
+                           '{"other":"hi"}', '{"prompt":"hi","extra":1}', '{"prompt":"hi","prompt":"bye"}'):
+                with self.subTest(guide=guide, answer=answer), self.assertRaisesRegex(RuntimeError, "prompt"):
+                    self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                    self.execute(prompt_guide=guide)
+
+    def test_sensenova_flattens_lines_before_preview_and_history(self):
+        self.settings["context_window"] = 4096
+        for structured in (False, True):
+            self.settings["json_output"] = structured
+            prompt = 'Replace "A  B" with "東京".\r\n \n  Keep the border.'
+            expected = 'Replace "A  B" with "東京". Keep the border.'
+            answer = json.dumps({"prompt": prompt}) if structured else prompt
+            self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+            result = self.execute(prompt_guide="SenseNova U1.6")
+            text = result.result[0]
+            self.assertEqual(json.loads(text)["prompt"] if structured else text, expected)
+            self.assertNotIn("\n", text)
+            self.assertEqual(result.ui["text"][0], text)
+            self.assertEqual(json.loads(result.result[1])["output_chars"], len(text))
+            self.execute(prompt_guide="SenseNova U1.6")
+            self.assertEqual(self.post.call_args.kwargs["json"]["messages"][-2]["content"], text)
+
+    def test_flux3_layout_validation_in_plain_and_json_output(self):
+        images = {"image10": SimpleNamespace(ndim=4, shape=(2, 5, 7, 3))}
+        cup = {"id": "cup_1", "bbox": [0, 100, 900, 1000], "desc": "A blue cup."}
+        move = {"id": "cup_1", "from": "ref_image_1", "src_bbox": cup["bbox"], "tgt_bbox": [20, 40, 70, 90], "desc": cup["desc"]}
+        for structured in (False, True):
+            self.settings["json_output"] = structured
+
+            def run(prompt):
+                answer = json.dumps({"prompt": prompt}) if structured else prompt
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                result = self.execute(prompt_guide="FLUX 3 Image Klein", images=images)
+                self.assertEqual(result.result[0], answer)
+
+            run('A sign reads "<cup_1>" beside a label reading "[{}]".')
+            run("A cup <cup_1>. " + json.dumps([cup]))
+            run("Move <cup_1> from <ref_image_1>. " + json.dumps([move]))
+            run("Remove <cup_1> from <ref_image_1>. " + json.dumps([{**move, "tgt_bbox": None}]))
+            run("Add <cup_1>. " + json.dumps([{**move, "from": "target", "src_bbox": None}]))
+            with self.assertRaisesRegex(RuntimeError, "FLUX"):
+                run("Move <cup_1> from <ref_image_0>. " + json.dumps([move]))
+            for prompt in ("A cup <cup_1>.", "A cup <cup_1>. [{", "A cup <cup_1>. []",
+                           "A cup. " + json.dumps([cup]), "A cup <cup_1> <cup_1>. " + json.dumps([cup])):
+                with self.subTest(prompt=prompt), self.assertRaisesRegex(RuntimeError, "FLUX"):
+                    run(prompt)
+            for rows in ([cup, cup], [{**cup, "id": "cup_2"}], [{**cup, "desc": ""}], [None],
+                         [{"id": "cup_1"}], [{**move, "from": "target", "src_bbox": None, "tgt_bbox": None}],
+                         [{**move, "from": "ref_image_2"}], [{**move, "from": "target"}], [{**move, "src_bbox": None}]):
+                with self.subTest(rows=rows), self.assertRaisesRegex(RuntimeError, "FLUX"):
+                    run("A cup <cup_1>. " + json.dumps(rows))
+            for box in ([0, 1, 2], [-1, 0, 3, 4], [0, 0, 1, 1001], [2, 1, 1, 3], [0, 2, 3, 2], [False, 0, 3, 4], [0.5, 0, 3, 4]):
+                with self.subTest(box=box), self.assertRaisesRegex(RuntimeError, "FLUX"):
+                    run("A cup <cup_1>. " + json.dumps([{**cup, "bbox": box}]))
+
+    def test_flux3_requested_reference_tags_use_a_multi_image_box_edit(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        guide = "FLUX 3 Image Klein"
+        prompt = "Place the vase <vase_1> from <ref_image_0> on the table <table_1> from <ref_image_1>. " + json.dumps([
+            {"id": "vase_1", "from": "ref_image_0", "src_bbox": [240, 380, 760, 620], "tgt_bbox": [335, 535, 645, 665], "desc": "Clear vase."},
+            {"id": "table_1", "from": "ref_image_1", "src_bbox": [625, 75, 920, 925], "tgt_bbox": [625, 75, 920, 925], "desc": "Low walnut table."},
+        ])
+        images = {
+            "image10": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
+            "image2": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
+        }
+        idea = "Move the vase from @image2 onto the table in @image10. Use <ref_image_0> and <ref_image_1> tags."
+        for structured in (False, True):
+            with self.subTest(json_output=structured):
+                self.settings["json_output"] = structured
+                answer = json.dumps({"prompt": prompt}) if structured else prompt
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                output = self.execute(prompt_guide=guide, prompt_idea=idea, images=images)
+                messages = self.post.call_args.kwargs["json"]["messages"]
+                self.assertEqual(messages[-1]["content"], idea)
+                self.assertIn("@image2 corresponds to image 1.", messages[0]["content"])
+                self.assertIn("@image10 corresponds to image 2.", messages[0]["content"])
+                self.assertIn("an edit that asks for zero-based source tags", messages[0]["content"])
+                self.assertEqual(output.result[0], answer)
+
+        self.settings["json_output"] = False
+        self.response.json.return_value = {"choices": [{"message": {"content": "Place the vase from <ref_image_0> on the table in <ref_image_1>."}}]}
+        with self.assertRaisesRegex(RuntimeError, "trailing JSON array"):
+            self.execute(prompt_guide=guide, prompt_idea=idea, images=images)
+
+    def test_ideogram_chooses_one_caption_format_and_keeps_negative_output_separate(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        guide = "Ideogram 4.6"
+        self.assertEqual([name for name in guides.get_guide_options() if name.startswith(guide)], [guide])
+        images = {
+            "image10": SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)),
+            "image2": SimpleNamespace(ndim=4, shape=(2, 5, 7, 3)),
+        }
+        t2i = {"compositional_deconstruction": {"background": "Blue sky above a ferry.", "elements": []}}
+        edit = {"instruction_caption": {
+            "high_level_instruction": "Replace the title in image 3.",
+            "content_change_instructions": [{"type": "text_reference:text_modify", "desc": 'Use "SPRING MENU" in image 3.'}],
+            "content_that_stay_the_same": [],
+            "style_change_instructions": [],
+            "style_that_stay_the_same": [],
+        }}
+        for idea, caption, plain, refs in (
+            ("Create a poster of a night ferry.", t2i, "A poster of a night ferry.", {}),
+            ("Use @image2 for inspiration only. Write a standalone ferry poster.", t2i, "A poster of a night ferry.", images),
+            ("Replace the title in @image10 with SPRING MENU.", edit, 'Replace the title in image 3 with "SPRING MENU".', images),
+        ):
+            for enabled in (False, True):
+                for negative in (False, True):
+                    with self.subTest(idea=idea, json_output=enabled, negative=negative):
+                        self.settings.update(json_output=enabled, negative_prompt=negative)
+                        if enabled:
+                            answer = json.dumps({**caption, **({"negative_prompt": "stray letters"} if negative else {})})
+                        else:
+                            answer = plain + ("\nNegative prompt: stray letters" if negative else "")
+                        self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                        result = self.execute(prompt_guide=guide, prompt_idea=idea, images=refs)
+                        system, user = self.post.call_args.kwargs["json"]["messages"]
+                        self.assertEqual(user["content"], idea)
+                        self.assertIn("Choose standalone generation or reference-guided editing from the Prompt Idea", system["content"])
+                        for key in ("## JSON output", "instruction_caption", "compositional_deconstruction"):
+                            self.assertEqual(key in system["content"], enabled)
+                        self.assertEqual("@image2 image 2/2 corresponds to image 2." in system["content"], bool(refs))
+                        self.assertEqual("@image10 corresponds to image 3." in system["content"], bool(refs))
+                        self.assertEqual(json.loads(result.result[0]) if enabled else result.result[0], caption if enabled else plain)
+                        self.assertEqual(result.ui.get("negative_prompt"), ["stray letters"] if negative else None)
+
+    def test_ideogram_rejects_mixed_and_incomplete_json_and_respects_plain_mode(self):
+        guide = "Ideogram 4.6"
+        for enabled, answer, error in (
+            (True, '{"compositional_deconstruction":{"background":"Night sky"}}', "elements array"),
+            (True, '{"instruction_caption":{}}', "five ordered edit fields"),
+            (True, '{"instruction_caption":{},"compositional_deconstruction":{"background":"Sky","elements":[]}}', "five ordered edit fields"),
+            (False, '```json\n{"compositional_deconstruction":{"background":"Night sky","elements":[]}}\n```', "JSON output was disabled"),
+        ):
+            with self.subTest(json_output=enabled, answer=answer):
+                self.settings["json_output"] = enabled
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.execute(prompt_guide=guide)
+
+    def test_new_image_guides_replace_only_the_old_gpt_image_option(self):
+        options = guides.get_guide_options()
+        self.assertNotIn("GPT Image 2.5", options)
+        self.assertIn("Nano Banana Pro", options)
+        for guide in ("Nano Banana 3", "GPT Image 2.6"):
+            self.assertEqual(options.count(guide), 1)
+            self.assertIn(guide, guides.GUIDE_SOURCES)
+            self.response.json.return_value = {"choices": [{"message": {"content": '{"prompt":"A blue cup."}'}}]}
+            with self.assertRaisesRegex(RuntimeError, "JSON output was disabled"):
+                self.execute(prompt_guide=guide)
+
+    def test_rewritten_image_guides_keep_negative_output_separate(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        prompt = 'A pale mug with the words "TEA HOUSE".'
+        flux_box = 'A mug <mug_1>. [{"id":"mug_1","bbox":[200,240,840,750],"desc":"Pale ceramic mug."}]'
+        answers = {
+            "FLUX.2 Klein 9B": {"prompt": prompt},
+            "FLUX 3 Image Klein": {"prompt": flux_box},
+            "Qwen Image 2.1": {"prompt": prompt},
+            "Nano Banana 3": {"prompt": prompt},
+            "GPT Image 2.6": {"prompt": prompt},
+            "MiniMax H3 - Image": {"expanded_caption": prompt, "aspect_ratio": "1:1"},
+        }
+
+        for guide, main in answers.items():
+            plain = flux_box if guide == "FLUX 3 Image Klein" else prompt
+            for enabled in (False, True):
+                with self.subTest(guide=guide, json_output=enabled):
+                    self.settings.update(json_output=enabled, negative_prompt=True)
+                    reply = json.dumps({**main, "negative_prompt": "stray lettering, glare"}) if enabled else plain + "\nNegative prompt: stray lettering, glare"
+                    self.response.json.return_value = {"choices": [{"message": {"content": reply}}]}
+                    output = self.execute(prompt_guide=guide)
+                    self.assertEqual(json.loads(output.result[0]) if enabled else output.result[0], main if enabled else plain)
+                    self.assertEqual(output.ui["negative_prompt"], ["stray lettering, glare"])
+                    system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                    self.assertIn('"negative_prompt"' if enabled else "Negative prompt: ", system)
+
+    def test_aspect_ratio_uses_only_opted_in_dimensions_or_selected_reference(self):
+        images = {"image2": SimpleNamespace(ndim=4, shape=(1, 900, 1200, 3))}
+        for settings, expected in (
+            ({}, None),
+            ({"layout_width": 1920, "layout_height": 1080}, None),
+            ({"layout_width": 1920, "layout_height": 1080, "use_layout_aspect_ratio": True}, "16:9"),
+            ({"use_layout_aspect_ratio": True}, "1:1"),
+            ({"aspect_reference": "@image2"}, "4:3"),
+            ({"aspect_reference": "image2", "use_layout_aspect_ratio": True}, "1:1"),
+        ):
+            with self.subTest(settings=settings):
+                self.execute(images=images, **settings)
+                system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                if expected:
+                    self.assertIn(f"Compose for a {expected} width-to-height ratio", system)
+                else:
+                    self.assertNotIn("Output framing context", system)
+        with self.assertRaisesRegex(ValueError, "connected IMAGE socket"):
+            self.execute(aspect_reference="image10", images=images)
+        with self.assertRaisesRegex(ValueError, "positive width and height"):
+            self.execute(use_layout_aspect_ratio=True, layout_height=0)
+
+    def test_aspect_context_keeps_native_boxes_and_user_text_in_plain_mode(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        self.settings["negative_prompt"] = True
+        bbox = [125, 90, 350, 820]
+        layout = [{"type": "text", "bbox": bbox, "text": "User's text", "desc": "Headline"}]
+        answer = {"caption": "A poster with <layout_1>.", "elements": [{"desc": "Large lettering."}], "negative_prompt": "blur"}
+        self.response.json.return_value = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+        result = self.execute(prompt_guide="FLUX 3 Image Klein", layout_elements=layout,
+                              layout_width=1296, layout_height=768, use_layout_aspect_ratio=True)
+        body = self.post.call_args.kwargs["json"]
+        self.assertIn("27:16 width-to-height ratio", body["messages"][0]["content"])
+        self.assertIn("response_format", body)
+        self.assertTrue(result.result[0].startswith("A poster with <layout_1>. "))
+        row = json.loads(result.result[0].split(". ", 1)[1])[0]
+        self.assertEqual(row["bbox"], bbox)
+        self.assertIn("User's text", row["desc"])
+        self.assertEqual(result.result[2], "blur")
+
+    def test_video_guides_map_each_modality_and_honor_output_toggles(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        pictures = {"image10": SimpleNamespace(ndim=4, shape=(1, 8, 8, 3)), "image2": SimpleNamespace(ndim=4, shape=(2, 8, 8, 3))}
+        videos = {"video4": object(), "video2": object()}
+        audios = {"audio4": {"waveform": SimpleNamespace(shape=(2, 1, 8))}, "audio5": {"waveform": SimpleNamespace(shape=(1, 1, 8))}}
+        idea = "Use @video4 for motion and the voice from @audio5. Do not add dialogue."
+        prompt = "Use @Video2 for motion and @Audio3 for voice characteristics. Leave dialogue unspecified."
+        for guide in ("HappyWan", "Muse Video 2"):
+            self.assertEqual(guides.get_guide_options().count(guide), 1)
+            for structured in (False, True):
+                with self.subTest(guide=guide, json_output=structured):
+                    self.settings.update(json_output=structured, negative_prompt=True)
+                    answer = json.dumps({"prompt": prompt, "negative_prompt": "flicker"}) if structured else prompt + "\nNegative prompt: flicker"
+                    self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                    output = self.execute(prompt_guide=guide, prompt_idea=idea, images=pictures, videos=videos, audios=audios)
+                    system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                    self.assertIn("@image10 corresponds to @Image3.", system)
+                    self.assertIn("@video4 corresponds to @Video2.", system)
+                    self.assertIn("@audio4 audio 2/2 corresponds to @Audio2.", system)
+                    self.assertIn("@audio5 corresponds to @Audio3.", system)
+                    self.assertEqual(json.loads(output.result[0])["prompt"] if structured else output.result[0], prompt)
+                    self.assertEqual(output.result[2], "flicker")
 
     def test_info_contains_no_credentials_session_or_prompt_contents(self):
         output = self.execute(images={"image1": object(), "image2": None}, videos={"video1": object()})

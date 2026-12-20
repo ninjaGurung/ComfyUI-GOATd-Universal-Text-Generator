@@ -1,6 +1,7 @@
 import { app } from "../../../scripts/app.js";
 import { goatFetch, keyReference, keyValue } from "./security.js";
 import { refreshContextControls } from "./context.js";
+import { createDialog, dialogActions } from "./dialogs.js";
 
 const defaults = {
     OpenRouter: "https://openrouter.ai/api/v1",
@@ -12,7 +13,7 @@ const defaults = {
     OpenCode: "https://opencode.ai/inference/openai/v1",
     "ComfyUI Local": "",
 };
-const primary = new Set(["provider", "model", "api_key", "thinking", "reasoning_effort", "seed", "control_after_generate", "json_output", "remember_context", "unload_model"]);
+const primary = new Set(["provider", "model", "api_key", "thinking", "reasoning_effort", "seed", "control_after_generate", "json_output", "remember_context", "unload_model", "negative_prompt"]);
 const generationDefaults = {
     model: "",
     temperature: -1, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1,
@@ -49,63 +50,68 @@ function commit(node, widget, value) {
 function editValue(node, widget, secret) {
     const state = node[stateKey];
     state.dialog?.close();
-    const dialog = document.createElement("dialog");
-    dialog.style.cssText = "position:fixed;inset:0;margin:auto;max-width:calc(100vw - 32px);max-height:calc(100vh - 32px);overflow:auto;width:440px;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
-    const form = document.createElement("form");
+    const apiKey = widget.name === "api_key";
+    const title = apiKey ? "API key" : secret ? "API key environment variable" : "Choose a model";
+    const description = apiKey ? `Set the API key for ${state.provider}. Leave it blank to use a server-configured key.`
+        : secret ? `Enter the name of an environment variable configured for ${state.provider} on the server.`
+        : `Choose a model from ${state.provider}, or enter a custom model ID.`;
+    const { dialog, form, body } = createDialog(title, description, secret ? "" : "models");
     form.method = "dialog";
     const label = document.createElement("label");
-    label.textContent = widget.name.replaceAll("_", " ");
-    label.style.display = "block";
+    label.textContent = apiKey ? "Provider key" : secret ? "Variable name" : "Search models or enter an ID";
     const input = document.createElement("input");
     input.type = secret ? "password" : "text";
-    input.value = String(widget.name === "api_key" ? keyValue(widget) : widget.value ?? "");
+    input.value = String(apiKey ? keyValue(widget) : widget.value ?? "");
     input.autocomplete = "off";
     input.spellcheck = false;
-    input.setAttribute("aria-label", label.textContent);
-    input.style.cssText = "box-sizing:border-box;width:100%;margin:10px 0 16px;padding:8px";
     label.append(input);
-    form.append(label);
+    body.append(label);
     if (!secret) {
+        const models = document.createElement("div");
+        models.className = "goat-model-list";
+        const toolbar = document.createElement("div");
+        toolbar.className = "goat-model-toolbar";
         const status = document.createElement("p");
+        status.className = "goat-dialog-status";
         status.setAttribute("role", "status");
-        status.style.cssText = "font-size:12px;margin:0 0 8px;overflow-wrap:anywhere";
+        const results = document.createElement("div");
+        results.className = "goat-model-results";
         const list = document.createElement("div");
         list.id = `goat-models-${++nextModelListId}`;
         list.setAttribute("role", "listbox");
         list.setAttribute("aria-label", "Available models");
-        list.style.cssText = "max-height:280px;overflow:auto;border:1px solid var(--border-color,#555);margin-bottom:12px";
+        const empty = document.createElement("p");
+        empty.className = "goat-model-empty";
+        results.append(list, empty);
         input.setAttribute("role", "combobox");
         input.setAttribute("aria-autocomplete", "list");
         input.setAttribute("aria-controls", list.id);
-        input.setAttribute("aria-expanded", "true");
-        input.placeholder = "Search models or enter a model ID";
         let filter = "", active = -1, filtered = [];
         const render = () => {
             filtered = state.models.filter((model) => model.toLowerCase().includes(filter.toLowerCase()));
             active = -1;
             input.removeAttribute("aria-activedescendant");
-            status.textContent = state.status || `${filtered.length} of ${state.models.length} models · Custom model IDs are also accepted.`;
+            input.setAttribute("aria-expanded", String(filtered.length > 0));
+            status.textContent = state.status || `${filtered.length} of ${state.models.length} models`;
+            list.hidden = !filtered.length;
+            empty.hidden = Boolean(filtered.length);
+            empty.textContent = state.request ? "You can enter a model ID while the list loads."
+                : state.models.length ? "No matches. Try a different search or use the ID you entered."
+                : "Enter a model ID or refresh the model list.";
             list.replaceChildren();
             for (const [index, model] of filtered.entries()) {
                 const option = document.createElement("div");
                 option.id = `${list.id}-${index}`;
                 option.setAttribute("role", "option");
                 option.setAttribute("aria-selected", "false");
+                if (model === widget.value) option.setAttribute("aria-current", "true");
                 option.textContent = model;
-                option.style.cssText = "padding:8px;cursor:pointer;overflow-wrap:anywhere";
-                if (index > 0) option.style.borderTop = "1px solid var(--border-color,#555)";
                 option.onpointerdown = (event) => event.preventDefault();
                 option.onclick = () => {
                     commit(node, widget, model);
                     dialog.close();
                 };
                 list.append(option);
-            }
-            if (!filtered.length) {
-                const empty = document.createElement("p");
-                empty.textContent = state.request ? "Loading models…" : "No matching models. Enter a custom model ID above.";
-                empty.style.padding = "0 8px";
-                list.append(empty);
             }
         };
         input.oninput = () => { filter = input.value; render(); };
@@ -116,7 +122,6 @@ function editValue(node, widget, secret) {
                     : (active + (event.key === "ArrowDown" ? 1 : -1) + filtered.length) % filtered.length;
                 for (const [index, option] of [...list.children].entries()) {
                     option.setAttribute("aria-selected", String(index === active));
-                    option.style.background = index === active ? "var(--comfy-input-bg,#444)" : "";
                 }
                 const option = list.children[active];
                 input.setAttribute("aria-activedescendant", option.id);
@@ -130,23 +135,15 @@ function editValue(node, widget, secret) {
         const refresh = document.createElement("button");
         refresh.type = "button";
         refresh.textContent = "Refresh models";
-        refresh.style.cssText = "display:block;margin-bottom:12px";
         refresh.onclick = () => refreshModels(node);
-        form.append(status, list, refresh);
+        toolbar.append(status, refresh);
+        models.append(toolbar, results);
+        body.append(models);
         state.renderModels = render;
         render();
     }
-    const cancel = document.createElement("button");
-    cancel.type = "button";
-    cancel.textContent = "Cancel";
-    cancel.onclick = () => dialog.close();
-    const ok = document.createElement("button");
-    ok.type = "submit";
-    ok.textContent = "OK";
-    ok.style.marginLeft = "8px";
-    form.append(cancel, ok);
+    dialogActions(dialog, form, apiKey ? "Save key" : secret ? "Save variable" : "Use model");
     form.onsubmit = () => commit(node, widget, input.value);
-    dialog.append(form);
     dialog.addEventListener("close", () => {
         dialog.remove();
         if (state.dialog === dialog) {
@@ -158,6 +155,7 @@ function editValue(node, widget, secret) {
     document.body.append(dialog);
     dialog.showModal();
     input.focus();
+    if (!secret) input.select();
 }
 
 function setupEditor(node, widget, secret) {
@@ -337,6 +335,13 @@ app.registerExtension({
                 widgets[name].callback = (...args) => {
                     changed?.apply(widgets[name], args);
                     refreshModels(this);
+                };
+            }
+            if (widgets.negative_prompt) {
+                const changed = widgets.negative_prompt.callback;
+                widgets.negative_prompt.callback = (...args) => {
+                    changed?.apply(widgets.negative_prompt, args);
+                    refreshContextControls(this);
                 };
             }
             const contextChanged = widgets.context_window.callback;

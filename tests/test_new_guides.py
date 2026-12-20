@@ -19,22 +19,20 @@ spec.loader.exec_module(guides)
 class NewGuideTests(unittest.TestCase):
     def test_minimax_image_guides_gate_json_structure(self):
         options = guides.get_guide_options()
-        edit_index = options.index("MiniMax H3 - Image Edit")
-        self.assertEqual(options[edit_index + 1], "MiniMax H3 - Text 2 Image")
-        for suffix, ratio_field in (("Image Edit", "target_aspect_ratio"), ("Text 2 Image", "aspect_ratio")):
-            name = f"MiniMax H3 - {suffix}"
-            with self.subTest(guide=name):
-                plain = guides.combine_system_prompt("", name)
-                structured = guides.combine_system_prompt("", name, json_output=True)
-                self.assertIn("Choose the canvas once, then write the final caption directly", plain)
-                self.assertIn("develop specific, generation-ready details within those constraints", plain)
-                self.assertIn("Return only the caption paragraph", plain)
-                self.assertNotIn("JSON", plain)
-                self.assertIn(f'"expanded_caption" and "{ratio_field}"', structured)
+        name = "MiniMax H3 - Image"
+        self.assertEqual(options.count(name), 1)
+        self.assertNotIn("MiniMax H3 - Image Edit", options)
+        self.assertNotIn("MiniMax H3 - Text 2 Image", options)
+        plain = guides.combine_system_prompt("", name)
+        self.assertIn("Return only the caption paragraph", plain)
+        self.assertNotIn('"expanded_caption"', plain)
+        structured = guides.combine_system_prompt("", name, json_output=True)
+        self.assertIn('"expanded_caption" and "aspect_ratio"', structured)
+        self.assertIn('"expanded_caption" and "target_aspect_ratio"', structured)
 
     def test_minimax_image_edit_maps_batched_images_in_transport_order(self):
         combined = guides.combine_system_prompt(
-            "", "MiniMax H3 - Image Edit", ("image10", "image2", "video1"),
+            "", "MiniMax H3 - Image", ("image10", "image2", "video1"),
             image_shapes={"image10": (1, 1024, 768), "image2": (2, 720, 1280)},
         )
         self.assertIn("@image2 image 1/2 corresponds to <Picture 1>, aspect ratio 16:9.", combined)
@@ -43,18 +41,18 @@ class NewGuideTests(unittest.TestCase):
         self.assertNotIn("video1", combined)
 
     def test_minimax_image_json_validates_each_guide_schema(self):
-        t2i = "MiniMax H3 - Text 2 Image"
-        edit = "MiniMax H3 - Image Edit"
-        guides.validate_guide_json(t2i, '{"expanded_caption":"A cabin.","aspect_ratio":"4:3"}')
-        guides.validate_guide_json(edit, '{"expanded_caption":"A cabin.","target_aspect_ratio":"7:5"}')
-        for name, result in (
-            (t2i, {"expanded_caption": "A cabin.", "aspect_ratio": "7:5"}),
-            (t2i, {"expanded_caption": "A cabin.", "aspect_ratio": "4:3", "extra": ""}),
-            (t2i, {"expanded_caption": 123, "aspect_ratio": "4:3"}),
-            (edit, {"expanded_caption": "A cabin.", "aspect_ratio": "4:3"}),
-            (edit, {"expanded_caption": "A cabin.", "target_aspect_ratio": "4:0"}),
+        name = "MiniMax H3 - Image"
+        guides.validate_guide_json(name, '{"expanded_caption":"A cabin.","aspect_ratio":"4:3"}')
+        guides.validate_guide_json(name, '{"expanded_caption":"A cabin.","target_aspect_ratio":"7:5"}')
+        for result in (
+            {"expanded_caption": "A cabin.", "aspect_ratio": "7:5"},
+            {"expanded_caption": "A cabin.", "aspect_ratio": "4:3", "extra": ""},
+            {"expanded_caption": 123, "aspect_ratio": "4:3"},
+            {"expanded_caption": " ", "target_aspect_ratio": "7:5"},
+            {"expanded_caption": "A cabin.", "target_aspect_ratio": "7:5", "aspect_ratio": "4:3"},
+            {"expanded_caption": "A cabin.", "target_aspect_ratio": "4:0"},
         ):
-            with self.subTest(guide=name, result=result), self.assertRaises(RuntimeError):
+            with self.subTest(result=result), self.assertRaises(RuntimeError):
                 guides.validate_guide_json(name, json.dumps(result))
 
     def test_minimax_ref2v_selects_its_six_sections_over_shared_t2v_format(self):
@@ -141,7 +139,7 @@ class NewGuideTests(unittest.TestCase):
         self.assertIn("without Markdown fences", combined)
 
     def test_other_guides_preserve_existing_format_instructions(self):
-        for name in ("None", "MOSS Image", "Qwen Image 2.1"):
+        for name in ("None", "MOSS Image"):
             self.assertEqual(guides.combine_system_prompt("System", name), guides.combine_system_prompt("System", name, json_output=True))
 
 

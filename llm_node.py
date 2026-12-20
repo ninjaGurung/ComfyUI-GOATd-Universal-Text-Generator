@@ -7,6 +7,7 @@ import os
 from collections import OrderedDict
 from functools import partial
 from hashlib import sha256
+from math import gcd
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
@@ -15,9 +16,12 @@ import requests
 
 from comfy_api.latest import io, ui
 
-from .media import add_media
+from .media import add_media, referenced_masks
 from .local import generate_local
-from .prompt_guides import combine_system_prompt, get_guide_options, validate_guide_json, validate_ideogram_plain_text
+from .prompt_guides import (
+    NATIVE_LAYOUT_GUIDES, TAGGED_VIDEO_GUIDES, combine_system_prompt, finalize_image_prompt, format_layout_prompt, get_guide_options,
+    layout_instructions, normalize_layout_elements, split_negative_prompt, validate_guide_json, validate_guide_plain_text,
+)
 from .stop_sequences import parse_stop_sequences
 from .security import is_loopback, session_keys
 
@@ -41,8 +45,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "Omit drafts, alternatives, your reasoning, commentary, and guide headings.\n\n"
     "When a prompt guide is selected, use its relevant rules, reference syntax, and output format. "
     "Develop the idea with concrete, generation-ready details appropriate to the guide, such as subject, action, setting, composition, lighting, motion, or sound. "
-    "Choose details the guide calls for when the user leaves them open. Preserve explicit facts, constraints, exact quoted text, and reference roles. "
-    "Use only supplied references and treat guide examples as examples. "
+    "Fulfill the user's creative brief directly and preserve their explicit choices, constraints, exact quoted text, and reference roles. "
+    "Use only supplied references. Ground added visual detail in the brief or visible evidence. "
+    "Keep unsupplied names, copy and timing open unless the user asks you to create them. Never invent source facts, dimensions or reference roles. "
+    "Guide templates describe structure. Never copy example content, placeholders or example settings into the prompt. "
+    "Describe a masked area only when the user explicitly tags its mask and both the mask and its matching image are connected. Otherwise omit mask descriptions. "
     "Without a guide, enhance the idea as a cohesive prompt in the user's requested format."
 )
 
@@ -410,12 +417,12 @@ class UniversalLLM(io.ComfyNode):
             is_deprecated=True,
             is_output_node=False,
             category="LLM",
-            description="Generate text with hosted or local LLMs. Reference connected media with @image1, @video1, or @audio1. Connect text to a STRING input, including CLIP Text Encode.",
+            description="Generate text with hosted or local LLMs. Reference connected media with @image1, @mask1, @video1, or @audio1. Connect text to a STRING input, including CLIP Text Encode.",
             search_aliases=["openrouter", "opencode", "cerebras", "ollama", "lm studio", "language model"],
             inputs=[
                 io.Combo.Input("provider", options=[*PROVIDERS, "ComfyUI Local"], default="OpenRouter"),
                 io.String.Input("model", default="", tooltip="Model ID from your provider or local server. ComfyUI Local uses the connected CLIP model instead. Media inputs require a compatible multimodal model."),
-                io.String.Input("prompt_idea", multiline=True, default="", dynamic_prompts=False, tooltip="Reference attachments by socket name: @image1, @video1, @audio1. All connected media are sent."),
+                io.String.Input("prompt_idea", multiline=True, default="", dynamic_prompts=False, tooltip="Connected images, videos and audio are sent automatically. Use @image1, @video1 or @audio1 to refer to them. Tag @mask1 to highlight a region of @image1."),
                 io.String.Input("system_prompt", multiline=True, default=DEFAULT_SYSTEM_PROMPT, dynamic_prompts=False, tooltip="System instructions. Attachment tags can also be used here."),
                 io.String.Input("api_key", optional=True, default="", socketless=True, tooltip="Session-only bearer key; omitted from saved workflows. Re-enter after reloading. Blank uses the provider's default environment key at its default endpoint."),
                 io.String.Input("api_key_env", optional=True, default="", tooltip="Provider's default key variable, or a name bound to this endpoint through server-side GOAT_API_KEY_BINDINGS. Arbitrary environment lookup is blocked."),
@@ -438,6 +445,7 @@ class UniversalLLM(io.ComfyNode):
                 io.Combo.Input("video_mode", optional=True, options=["auto", "native", "frames"], default="auto", tooltip="Auto sends native video on OpenRouter/custom servers and sampled frames on image-only providers. Frame mode analyzes visuals without the soundtrack."),
                 io.Int.Input("video_frame_count", optional=True, default=0, min=0, max=2147483647, tooltip="0 automatically samples frames using duration, resolution, and connected references, with shared soft budgets. Positive values request that many frames from each video. More frames generally take longer. Native-video mode ignores this field."),
                 io.Autogrow.Input("images", template=io.Autogrow.TemplateNames(io.Image.Input("image"), names=[f"image{i}" for i in range(1, 11)], min=0), optional=True, tooltip="Connect up to 10 IMAGE sockets. Reference each socket's complete batch with @image1, @image2, etc."),
+                io.Autogrow.Input("masks", template=io.Autogrow.TemplateNames(io.Mask.Input("mask"), names=[f"mask{i}" for i in range(1, 11)], min=0), optional=True, tooltip="Optional mask for the same-numbered image. Tag @mask1 to highlight the selected area of image1. White selects, black preserves."),
                 io.Autogrow.Input("videos", template=io.Autogrow.TemplateNames(io.Video.Input("video"), names=[f"video{i}" for i in range(1, 5)], min=0), optional=True, tooltip="Connect up to 4 VIDEO sockets. Reference them with @video1, @video2, etc."),
                 io.Autogrow.Input("audios", template=io.Autogrow.TemplateNames(io.Audio.Input("audio"), names=[f"audio{i}" for i in range(1, 7)], min=0), optional=True, tooltip="Connect up to 6 AUDIO sockets. Reference each socket's complete batch with @audio1, @audio2, etc. Requires OpenRouter, a compatible custom server, or an audio-capable ComfyUI Local model."),
                 io.Clip.Input("clip", optional=True, tooltip="For ComfyUI Local: connect a generation-capable model from Load CLIP or a compatible GGUF loader. Standard CLIP and encoder-only T5 cannot generate text."),
@@ -460,19 +468,33 @@ class UniversalLLM(io.ComfyNode):
         return io.NodeOutput(text, ui=ui.PreviewText(text))
 
     @classmethod
-    def generate(cls, provider, model, prompt_idea, system_prompt, api_key="", api_key_env="", base_url="", thinking="auto", reasoning_effort="auto", max_output_tokens=1024, context_window=0, temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=-1, stop_sequences="", timeout_seconds=120, force_regenerate=False, video_mode="auto", video_frame_count=0, images=None, videos=None, audios=None, clip=None, history=None, json_output=False, _metadata=None, _model_unloads=None):
+    def generate(cls, provider, model, prompt_idea, system_prompt, api_key="", api_key_env="", base_url="", thinking="auto", reasoning_effort="auto", max_output_tokens=1024, context_window=0, temperature=0.7, top_p=-1.0, top_k=-1, min_p=-1.0, repetition_penalty=-1.0, frequency_penalty=0.0, presence_penalty=0.0, seed=-1, stop_sequences="", timeout_seconds=120, force_regenerate=False, video_mode="auto", video_frame_count=0, images=None, videos=None, audios=None, clip=None, history=None, json_output=False, _metadata=None, _model_unloads=None, masks=None, _user_system_prompt=None):
         if provider not in PROVIDERS and provider != "ComfyUI Local":
             raise ValueError("Choose a supported LLM provider.")
         if thinking not in ("auto", "enabled", "disabled") or reasoning_effort not in REASONING_EFFORTS:
             raise ValueError("Choose a supported thinking mode and reasoning effort.")
         if _metadata is not None:
             _metadata.update(endpoint=None, parameters_sent=None, provider_usage=None, finish_reason=None)
+        # Examples in a prompt guide must never activate a connected mask.
+        user_system = system_prompt if _user_system_prompt is None else _user_system_prompt
+        if "@mask" in prompt_idea or "@mask" in user_system:
+            prompt_idea, masks = referenced_masks(prompt_idea, user_system, images, masks)
+        else:
+            masks = None
+        if masks:
+            system_prompt += (
+                "\n\nDescribe only explicitly tagged masks linked to their matching images. Each @maskN locates a region of @imageN. "
+                "Use the supplied mask bounds to locate the selected subject in the original. Describe the masked area by subject and location, without quoting coordinates. "
+                "Follow the guide's image numbering. The preview color is artificial. Omit it from the output and preserve any colors the user specifies. "
+                "For inpainting, describe the intended result inside the area, blend it with the surroundings and preserve unmasked details unless directed otherwise. "
+                "Never invent a region for an empty mask."
+            )
         if json_output:
             system_prompt += '\n\nJSON output is enabled. This output-format requirement overrides conflicting format instructions above: return only one valid JSON object, without Markdown fences or commentary. Follow any requested JSON structure; otherwise place the generated text in a "prompt" string field.'
         if provider == "ComfyUI Local":
             if history:
                 prompt_idea = _transcript(history).replace("@", "＠") + "\n\nUser: " + prompt_idea
-            text = generate_local(clip, prompt_idea, system_prompt, thinking, max_output_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, seed, stop_sequences, images, videos, audios, video_mode, video_frame_count)
+            text = generate_local(clip, prompt_idea, system_prompt, thinking, max_output_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, seed, stop_sequences, images, videos, audios, video_mode, video_frame_count, masks)
             return (_validate_json(text) if json_output else text,)
         if not model.strip():
             raise ValueError("Enter a model name from your provider or local server.")
@@ -499,7 +521,7 @@ class UniversalLLM(io.ComfyNode):
             if provider == "Ollama":
                 parameters["options"] = {name: value for name, value in body["options"].items() if name != "stop"}
             _metadata.update(endpoint=endpoint, parameters_sent=parameters)
-        add_media(body, provider, prompt_idea, system_prompt, images, videos, audios, video_mode, video_frame_count)
+        add_media(body, provider, prompt_idea, system_prompt, images, videos, audios, video_mode, video_frame_count, masks)
         if history:
             if provider == "LM Studio":
                 prefix = _transcript(history) + "\n\nUser: "
@@ -566,7 +588,7 @@ class UniversalLLM(io.ComfyNode):
 
 
 TEXT_SETTINGS = io.Custom("GOAT_TEXT_SETTINGS")
-PROMPT_INPUTS = {"prompt_idea", "system_prompt", "images", "videos", "audios", "clip"}
+PROMPT_INPUTS = {"prompt_idea", "system_prompt", "images", "masks", "videos", "audios", "clip"}
 
 
 class GOATTextGeneratorSettings(io.ComfyNode):
@@ -582,6 +604,7 @@ class GOATTextGeneratorSettings(io.ComfyNode):
                 field.default = defaults[field.id]
         fields.append(io.Boolean.Input("remember_context", display_name="Remember context", optional=True, default=False, tooltip="Remember previous text generations. Enabling starts at 8192 tokens; context_window remains editable. Disabling uses 0 and clears history on the next generation."))
         fields.append(io.Boolean.Input("unload_model", display_name="Unload model", optional=True, default=True, socketless=True, tooltip="Unloads the LM Studio or Ollama model after prompt generation. Turning this off can leave the model in VRAM and cause out-of-memory (OOM) errors in later nodes."))
+        fields.append(io.Boolean.Input("negative_prompt", display_name="Negative Prompt", optional=True, default=False, socketless=True, tooltip="Generate a separate negative prompt in the same response as Output."))
         return io.Schema(
             node_id="GOATTextGeneratorSettings",
             display_name="GOAT'd Text Generator Settings 🐐",
@@ -641,7 +664,7 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             node_id="GOATUniversalTextGenerator",
             display_name="GOAT'd Text Generator 🐐",
             category="LLM/GOAT'd",
-            description="Turn a prompt idea into text using your selected guide and system prompt. Outputs generated text and a JSON info string for text viewer nodes.",
+            description="Turn a prompt idea into text using your selected guide and system prompt. Outputs the positive prompt, JSON generation info, and the negative prompt when enabled.",
             search_aliases=["universal llm", "openrouter", "opencode", "cerebras", "ollama", "lm studio", "language model"],
             is_output_node=True,
             hidden=[io.Hidden.prompt, io.Hidden.unique_id],
@@ -650,14 +673,24 @@ class GOATUniversalTextGenerator(io.ComfyNode):
                 fields["system_prompt"],
                 io.Combo.Input("prompt_guide", options=get_guide_options(), default="None"),
                 fields["images"],
+                fields["masks"],
                 fields["videos"],
                 fields["audios"],
                 fields["clip"],
                 TEXT_SETTINGS.Input("settings"),
                 io.String.Input("context_session", optional=True, default="", dynamic_prompts=False, socketless=True),
                 io.Int.Input("context_reset", optional=True, default=0, min=0, max=2147483647, socketless=True),
+                io.Array.Input("layout_elements", optional=True, tooltip="Connect elements from Create Bounding Boxes. Uses box positions, descriptions and literal text."),
+                io.Int.Input("layout_width", optional=True, default=1024, min=1, advanced=True, tooltip="Target canvas width for a linked MOSS Image layout."),
+                io.Int.Input("layout_height", optional=True, default=1024, min=1, advanced=True, tooltip="Target canvas height for a linked MOSS Image layout."),
+                io.Boolean.Input("use_layout_aspect_ratio", display_name="Use Layout Aspect Ratio", optional=True, default=False, advanced=True, tooltip="Use layout width and height as the requested output shape for prompt writing, even without boxes."),
+                io.String.Input("aspect_reference", display_name="Aspect Reference", optional=True, default="", dynamic_prompts=False, advanced=True, tooltip="Optional connected image socket, such as image2, to match its aspect ratio. Used when Use Layout Aspect Ratio is off."),
             ],
-            outputs=[io.String.Output("text", display_name="text"), io.String.Output("info", display_name="info")],
+            outputs=[
+                io.String.Output("text", display_name="Positive prompt"),
+                io.String.Output("info"),
+                io.String.Output("negative_prompt", display_name="Negative prompt"),
+            ],
         )
 
     @classmethod
@@ -665,12 +698,12 @@ class GOATUniversalTextGenerator(io.ComfyNode):
         return float("nan") if isinstance(settings, dict) and (settings.get("force_regenerate", False) or settings.get("context_window", 0) > 0) else ""
 
     @classmethod
-    def execute(cls, prompt_idea, system_prompt, prompt_guide, settings, clip=None, images=None, videos=None, audios=None, context_session="", context_reset=0):
+    def execute(cls, prompt_idea, system_prompt, prompt_guide, settings, clip=None, images=None, videos=None, audios=None, context_session="", context_reset=0, masks=None, layout_elements=None, layout_width=1024, layout_height=1024, use_layout_aspect_ratio=False, aspect_reference=""):
         if not isinstance(settings, dict):
             raise ValueError("Connect GOAT'd Text Generator Settings 🐐 to settings.")
         fields = [field for field in GOATTextGeneratorSettings.define_schema().inputs if field.id != "remember_context"]
         settings_fields = {field.id for field in fields}
-        if settings_fields - settings.keys() - {"unload_model"} or settings.keys() - settings_fields:
+        if settings_fields - settings.keys() - {"unload_model", "negative_prompt"} or settings.keys() - settings_fields:
             raise ValueError("Reconnect Text Generator Settings; its settings data is incomplete or incompatible.")
         for field in fields:
             default = field.default
@@ -686,20 +719,65 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             if not valid:
                 raise ValueError(f"Settings value {field.id} has an invalid type. Reconnect Text Generator Settings.")
         settings = dict(settings)
+        generate_negative = settings.pop("negative_prompt", False)
         provider = settings["provider"]
         model_unloads = {} if settings.pop("unload_model", True) and provider in ("LM Studio", "Ollama") else None
         reference_names = tuple(name for group in (images, videos, audios) for name, value in (group or {}).items() if value is not None)
         guide_inputs = {}
-        if prompt_guide in ("MiniMax H3 - Image Edit", "Ideogram 4.6 - Image Edit"):
+        if prompt_guide in (
+            *TAGGED_VIDEO_GUIDES,
+            "MiniMax H3 - Image", "Ideogram 4.6", "SenseNova U1.6", "Qwen Image 2.1",
+            "FLUX.2 Klein 9B", "FLUX 3 Image Klein", "Nano Banana 3", "GPT Image 2.6",
+        ):
             guide_inputs["image_shapes"] = {name: image.shape[:3] for name, image in (images or {}).items() if image is not None and image.ndim == 4}
+        if prompt_guide in TAGGED_VIDEO_GUIDES:
+            guide_inputs["audio_counts"] = {name: audio["waveform"].shape[0] for name, audio in (audios or {}).items() if audio is not None}
+        layout = normalize_layout_elements(layout_elements) if layout_elements is not None else []
+        native_layout = bool(layout) and prompt_guide in NATIVE_LAYOUT_GUIDES
+        if native_layout and prompt_guide == "MOSS Image" and any(type(side) is not int or side < 1 for side in (layout_width, layout_height)):
+            raise ValueError("Set a positive layout width and height for the MOSS Image canvas.")
         json_output = settings.get("json_output", False)
-        system = combine_system_prompt(system_prompt, prompt_guide, reference_names=reference_names, json_output=json_output, **guide_inputs)
+        provider_json = json_output or native_layout
+        system = combine_system_prompt(system_prompt, prompt_guide, reference_names=reference_names, json_output=provider_json, **guide_inputs)
         limit = max(0, settings["context_window"])
         if not isinstance(context_session, str) or len(context_session) > 128:
             raise ValueError("Invalid conversation session. Reload the generator node.")
         if not isinstance(context_reset, int) or isinstance(context_reset, bool):
             raise ValueError("Invalid conversation reset value. Reload the generator node.")
         identity = sha256(repr((settings["provider"], settings["model"], settings["base_url"], settings.get("json_output", False), system, id(clip) if clip is not None else None)).encode("utf-8")).hexdigest()
+        if layout:
+            system += layout_instructions(prompt_guide, layout, layout_width, layout_height)
+        if use_layout_aspect_ratio or aspect_reference.strip():
+            width, height = layout_width, layout_height
+            source = "the requested output dimensions"
+            if not use_layout_aspect_ratio:
+                name = aspect_reference.strip().removeprefix("@")
+                image = (images or {}).get(name)
+                if image is None or image.ndim != 4 or image.shape[0] < 1:
+                    raise ValueError("Aspect reference must name a connected IMAGE socket, such as image2.")
+                _, height, width, _ = image.shape
+                source = f"the selected reference @{name}"
+            if any(type(side) is not int or side < 1 for side in (width, height)):
+                raise ValueError("Use positive width and height for aspect-ratio guidance.")
+            divisor = gcd(width, height)
+            system += (
+                f"\n\nOutput framing context from {source} ({width} × {height} pixels). "
+                f"Compose for a {width // divisor}:{height // divisor} width-to-height ratio. "
+                "If the required schema has an output aspect-ratio field, use this ratio or the nearest supported preset. "
+                "Keep resolution and settings out of the caption unless the user requests them. "
+                "This context does not change any linked box coordinates."
+            )
+        if generate_negative:
+            system += (
+                "\n\nRequired output addition, overriding any earlier limits on fields or sections. "
+                "Based on the prompt idea and your generated output, write a concise negative prompt listing "
+                "unwanted elements and artifacts specific to this scene and medium. Respect explicit exclusions "
+                "and avoid excluding desired details. Use comma-separated terms. "
+            )
+            if provider_json:
+                system += 'Keep the requested JSON fields (use "prompt" for unstructured output) and add one top-level string field named "negative_prompt" in the same object.'
+            else:
+                system += 'Write the main output first, then start a new line with exactly "Negative prompt: " followed by the negative prompt. No Markdown or commentary.'
         summary_info = {"requests": 0, "status": "not_needed"}
 
         def summarize(earlier, tokens):
@@ -728,18 +806,31 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             metadata = {}
             started = monotonic()
             text, = UniversalLLM.generate(
-                **settings,
+                **{**settings, "json_output": provider_json},
                 prompt_idea=prompt_idea,
                 system_prompt=system,
-                clip=clip, images=images, videos=videos, audios=audios,
+                clip=clip, images=images, videos=videos, audios=audios, masks=masks,
+                _user_system_prompt=system_prompt,
                 history=history,
                 _metadata=metadata,
                 _model_unloads=model_unloads,
             )
-            if json_output:
+            negative = ""
+            if generate_negative:
+                text, negative = split_negative_prompt(text, provider_json)
+            if native_layout:
+                text = format_layout_prompt(prompt_guide, text, layout, json_output, layout_width, layout_height)
+            elif json_output:
                 validate_guide_json(prompt_guide, text)
-            elif prompt_guide.startswith("Ideogram 4.6 - "):
-                validate_ideogram_plain_text(text)
+            elif prompt_guide in (
+                *TAGGED_VIDEO_GUIDES,
+                "MiniMax H3 - Image", "Ideogram 4.6", "Qwen Image 2.1",
+                "FLUX.2 Klein 9B", "FLUX 3 Image Klein", "Nano Banana 3", "GPT Image 2.6",
+            ):
+                validate_guide_plain_text(prompt_guide, text)
+            if prompt_guide in ("SenseNova U1.6", "FLUX 3 Image Klein"):
+                image_count = sum(shape[0] for shape in guide_inputs["image_shapes"].values())
+                text = finalize_image_prompt(prompt_guide, text, json_output, image_count)
             elapsed = monotonic() - started
             used = _context_tokens(system + prompt_idea + text)
             if limit and context_session:
@@ -779,5 +870,9 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             "media": {name: sum(value is not None for value in (group or {}).values()) for name, group in (("image_sockets", images), ("video_sockets", videos), ("audio_sockets", audios))},
             "output_chars": len(text),
         }
-        preview = {"text": [text], "context_usage": [{"used": used, "limit": limit, "estimated": True}]} if limit else ui.PreviewText(text)
-        return io.NodeOutput(text, json.dumps(info, ensure_ascii=False, indent=2), ui=preview)
+        preview = {"text": [text]} if limit or generate_negative else ui.PreviewText(text)
+        if limit:
+            preview["context_usage"] = [{"used": used, "limit": limit, "estimated": True}]
+        if generate_negative:
+            preview["negative_prompt"] = [negative]
+        return io.NodeOutput(text, json.dumps(info, ensure_ascii=False, indent=2), negative, ui=preview)

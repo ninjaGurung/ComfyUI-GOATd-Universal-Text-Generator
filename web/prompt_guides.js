@@ -1,12 +1,13 @@
 import { app } from "../../../scripts/app.js";
 import { goatFetch } from "./security.js";
+import { createDialog, dialogActions } from "./dialogs.js";
 
 const states = new Map();
 let catalog = { guides: [], folders: [], formats: [".md", ".txt", ".text", ".docx", ".pdf"] };
 let refreshRequest;
 let mutationQueue = Promise.resolve();
 let revision = 0;
-const families = ["MiniMax H3", "Seedance", "Ideogram 4.6"];
+const families = ["MiniMax H3", "Seedance"];
 const order = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base" });
 const menuText = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 
@@ -62,21 +63,16 @@ function editor(widget, state, target) {
     const folder = target?.kind === "folder";
     const renaming = Boolean(target);
     state.dialog?.close();
-    const dialog = document.createElement("dialog");
+    const title = renaming ? `Rename ${target.kind}` : "Add a prompt guide";
+    const { dialog, form, body } = createDialog(title,
+        renaming ? "" : "Upload a guide to use when generating prompts. It’s saved in your local guide library.",
+        renaming ? "" : "upload");
     state.dialog = dialog;
-    dialog.style.cssText = "position:fixed;inset:0;margin:auto;box-sizing:border-box;width:460px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
-    const form = document.createElement("form");
-    const title = document.createElement("h3");
-    title.textContent = renaming ? `Rename ${target.kind}` : "Add a prompt guide";
-    form.append(title);
     const field = (labelText, input) => {
         const label = document.createElement("label");
         label.textContent = labelText;
-        label.style.cssText = "display:block;margin:12px 0";
-        input.setAttribute("aria-label", labelText);
-        input.style.cssText = "box-sizing:border-box;width:100%;padding:8px;margin-top:4px";
         label.append(input);
-        form.append(label);
+        body.append(label);
         return input;
     };
     let file, folderSelect, newFolder;
@@ -85,6 +81,12 @@ function editor(widget, state, target) {
         file.type = "file";
         file.accept = catalog.formats.join(",");
         file.required = true;
+        const hint = document.createElement("p");
+        hint.className = "goat-dialog-hint";
+        hint.id = `${dialog.getAttribute("aria-labelledby")}-formats`;
+        hint.textContent = `${catalog.formats.join(", ")}. PDFs need selectable text.`;
+        file.setAttribute("aria-describedby", hint.id);
+        body.append(hint);
     }
     const name = field(folder ? "Folder name" : "Guide name", document.createElement("input"));
     name.type = "text";
@@ -106,56 +108,44 @@ function editor(widget, state, target) {
         newFolder = field("New folder name", document.createElement("input"));
         newFolder.type = "text";
         newFolder.maxLength = 120;
-        newFolder.parentElement.style.display = "none";
+        newFolder.parentElement.hidden = true;
         folderSelect.onchange = () => {
             const creating = folderSelect.value === "__new__";
-            newFolder.parentElement.style.display = creating ? "block" : "none";
+            newFolder.parentElement.hidden = !creating;
             newFolder.required = creating;
             if (creating) newFolder.focus();
         };
-        const hint = document.createElement("p");
-        hint.textContent = "Guides are saved locally for future workflows. Word files must be .docx; PDFs must contain selectable text.";
-        hint.style.cssText = "font-size:12px;line-height:1.5";
-        form.append(hint);
     }
     const status = document.createElement("p");
+    status.className = "goat-dialog-status";
     status.setAttribute("role", "status");
-    status.style.cssText = "overflow-wrap:anywhere";
-    form.append(status);
-    const buttons = document.createElement("div");
-    buttons.style.cssText = "display:flex;justify-content:flex-end;gap:8px";
-    const cancel = document.createElement("button");
-    cancel.type = "button";
-    cancel.textContent = "Cancel";
-    cancel.onclick = () => dialog.close();
-    const save = document.createElement("button");
-    save.type = "submit";
-    save.textContent = renaming ? "Rename" : "Add guide";
-    buttons.append(cancel, save);
-    form.append(buttons);
+    body.append(status);
+    const { submit: save } = dialogActions(dialog, form, renaming ? "Rename" : "Add guide");
     let saving = false;
     form.onsubmit = async (event) => {
         event.preventDefault();
         if (saving) return;
         saving = true;
         save.disabled = true;
+        status.className = "goat-dialog-status";
         status.textContent = renaming ? "Saving…" : "Reading guide…";
         try {
             let options;
             if (renaming) options = { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(folder ? { id: target.item.id } : { value: target.item.value }), name: name.value.trim() }) };
             else {
                 if (!file.files?.[0]) throw new Error("Choose a guide file.");
-                const body = new FormData();
-                body.append("file", file.files[0]);
-                body.append("name", name.value.trim());
-                body.append("folder", folderSelect.value === "__new__" ? "" : folderSelect.value);
-                body.append("new_folder", folderSelect.value === "__new__" ? newFolder.value.trim() : "");
-                options = { method: "POST", body };
+                const data = new FormData();
+                data.append("file", file.files[0]);
+                data.append("name", name.value.trim());
+                data.append("folder", folderSelect.value === "__new__" ? "" : folderSelect.value);
+                data.append("new_folder", folderSelect.value === "__new__" ? newFolder.value.trim() : "");
+                options = { method: "POST", body: data };
             }
             const result = await mutate(options, folder);
             if (dialog.open && states.has(widget) && !renaming) selectGuide(widget, state, result.value);
             dialog.close();
         } catch (error) {
+            status.className = "goat-dialog-status goat-dialog-status--error";
             status.textContent = error.message || "Could not save the guide. Try again.";
         } finally {
             saving = false;
@@ -166,7 +156,6 @@ function editor(widget, state, target) {
         dialog.remove();
         if (state.dialog === dialog) state.dialog = null;
     });
-    dialog.append(form);
     document.body.append(dialog);
     dialog.showModal();
     (file ?? name).focus();
@@ -174,32 +163,16 @@ function editor(widget, state, target) {
 
 function confirmDelete(state, target) {
     state.dialog?.close();
-    const dialog = document.createElement("dialog");
-    state.dialog = dialog;
-    dialog.style.cssText = "position:fixed;inset:0;margin:auto;box-sizing:border-box;width:440px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:var(--comfy-menu-bg,#222);color:var(--input-text,#ddd);border:1px solid var(--border-color,#555);border-radius:8px;padding:20px";
-    const form = document.createElement("form");
-    const title = document.createElement("h3");
-    title.textContent = `Delete ${target.kind}?`;
-    const description = document.createElement("p");
-    description.textContent = target.kind === "folder"
+    const description = target.kind === "folder"
         ? `Delete the folder “${target.item.name}”? Its guides will be kept in the main list.`
         : `Delete the guide “${target.item.name}”? This removes its saved guidance. Nodes using it will switch to None.`;
-    description.style.cssText = "line-height:1.5;overflow-wrap:anywhere";
+    const { dialog, form, body } = createDialog(`Delete ${target.kind}?`, description, "danger");
+    state.dialog = dialog;
     const status = document.createElement("p");
+    status.className = "goat-dialog-status";
     status.setAttribute("role", "status");
-    status.style.cssText = "overflow-wrap:anywhere";
-    const buttons = document.createElement("div");
-    buttons.style.cssText = "display:flex;justify-content:flex-end;gap:12px";
-    const cancel = document.createElement("button");
-    cancel.type = "button";
-    cancel.textContent = "Cancel";
-    cancel.onclick = () => dialog.close();
-    const remove = document.createElement("button");
-    remove.type = "submit";
-    remove.textContent = "Delete";
-    remove.style.cssText = "background:#a52630;color:#fff;border:1px solid #cf4550;border-radius:4px;padding:6px 14px";
-    buttons.append(cancel, remove);
-    form.append(title, description, status, buttons);
+    body.append(status);
+    const { cancel, submit: remove } = dialogActions(dialog, form, "Delete");
     let saving = false;
     dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
     form.onsubmit = async (event) => {
@@ -208,6 +181,7 @@ function confirmDelete(state, target) {
         saving = true;
         cancel.disabled = true;
         remove.disabled = true;
+        status.className = "goat-dialog-status";
         status.textContent = "Deleting…";
         try {
             const folder = target.kind === "folder";
@@ -215,6 +189,7 @@ function confirmDelete(state, target) {
                 body: JSON.stringify(folder ? { id: target.item.id } : { value: target.item.value }) }, folder, folder ? undefined : target.item.value);
             dialog.close();
         } catch (error) {
+            status.className = "goat-dialog-status goat-dialog-status--error";
             status.textContent = error.message || "Could not delete. Try again.";
         } finally {
             saving = false;
@@ -226,7 +201,6 @@ function confirmDelete(state, target) {
         dialog.remove();
         if (state.dialog === dialog) state.dialog = null;
     });
-    dialog.append(form);
     document.body.append(dialog);
     dialog.showModal();
     cancel.focus();

@@ -109,6 +109,7 @@ function setup({ roles = true, builtins = ["None", "MiniMax H3 - Pika", "Seedanc
     const source = readFileSync(new URL("../web/prompt_guides.js", import.meta.url), "utf8")
         .replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
     context.goatFetch = (...args) => context.api.fetchApi(...args);
+    vm.runInNewContext(readFileSync(new URL("../web/dialogs.js", import.meta.url), "utf8").replace(/^export /gm, ""), context);
     vm.runInNewContext(source, context);
     const node = { pos: [0, 0], size: [560, 800], setDirtyCanvas() {} };
     const makeWidget = () => ({ value: "None", options: { values: [...builtins] }, setValue(value) { this.value = value; }, draw() { return this.value; } });
@@ -127,8 +128,10 @@ function setup({ roles = true, builtins = ["None", "MiniMax H3 - Pika", "Seedanc
 function formFields(document) {
     const dialog = document.body.children.at(-1);
     const form = dialog.children[0];
-    const fields = Object.fromEntries(form.children.filter((child) => child.tag === "label").map((label) => [label.textContent, label.children[0]]));
-    return { dialog, form, fields, status: form.children.find((child) => child.role === "status") };
+    const [header, body] = form.children;
+    const fields = Object.fromEntries(body.children.filter((child) => child.tag === "label").map((label) => [label.textContent, label.children[0]]));
+    return { dialog, form, fields, title: header.children[0], description: header.children[1],
+        status: body.children.find((child) => child.role === "status") };
 }
 const submit = (form) => form.onsubmit({ preventDefault() {} });
 
@@ -275,10 +278,12 @@ test("leaving an old folder cannot retract a newly opened folder and focused sub
 });
 
 test("menu preserves bundled groups and offers custom folder rename without serializing actions", async () => {
-    const s = setup({ builtins: ["None", "MiniMax H3 - Image Edit", "MiniMax H3 - Text 2 Image", "MiniMax H3 - Pika", "Seedance 2.5"] });
+    const s = setup({ builtins: ["None", "MiniMax H3 - Image", "MiniMax H3 - Pika", "Seedance 2.5"] });
     const menu = await s.open();
     assert.equal(menu[0].content, "📁 MiniMax H3");
-    assert.deepEqual(Array.from(menu[0].submenu.options, (item) => item.content), ["Image Edit", "Text 2 Image", "Pika"]);
+    assert.deepEqual(Array.from(menu[0].submenu.options, (item) => item.content), ["Image", "Pika"]);
+    menu[0].submenu.options[0].callback();
+    assert.equal(s.widget.value, "MiniMax H3 - Image");
     assert.equal(menu[0].submenu.options.some((item) => item?.content === "Rename folder…"), false);
     assert.equal(menu[2].content, "📁 My guides");
     assert.equal(menu[2].submenu.options.some((item) => item?.content === "Rename folder…"), false);
@@ -292,18 +297,15 @@ test("menu preserves bundled groups and offers custom folder rename without seri
     assert.equal(s.widget.value, "Custom:one");
 });
 
-test("Ideogram 4.6 groups both built-in guides and saves their full values", async () => {
-    const builtins = ["None", "Ideogram 4.6 - Image Edit", "Ideogram 4.6 - T2I"];
-    const s = setup({ builtins });
+test("Ideogram 4.6 is a single selectable entry at the top level", async () => {
+    const s = setup({ builtins: ["None", "Ideogram 4.6"] });
     const menu = await s.open();
-    const folder = menu.find((item) => item?.content === "📁 Ideogram 4.6");
-    assert.equal(folder.guideActions, undefined);
-    assert.deepEqual(Array.from(folder.submenu.options, (item) => item.content), ["Image Edit", "T2I"]);
-    for (const [index, item] of folder.submenu.options.entries()) {
-        item.callback();
-        assert.equal(s.widget.value, builtins[index + 1]);
-        assert.equal(menu.some((entry) => entry?.content === s.widget.value), false);
-    }
+    const entries = menu.filter((item) => item?.content.includes("Ideogram"));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].content, "Ideogram 4.6");
+    assert.equal(entries[0].submenu, undefined);
+    entries[0].callback();
+    assert.equal(s.widget.value, "Ideogram 4.6");
 });
 
 test("import sends local multipart file/name/folder and updates every live widget", async () => {
@@ -412,20 +414,20 @@ test("new folder name is displayed only for New folder and name limits match the
     menu.at(-1).callback();
     const { fields } = formFields(s.document);
     const name = fields["New folder name"];
-    assert.equal(name.parentElement.style.display, "none");
+    assert.equal(name.parentElement.hidden, true);
     assert.equal(fields["Guide name"].maxLength, 120);
     assert.equal(name.maxLength, 120);
     fields.Folder.value = "__new__";
     fields.Folder.onchange();
-    assert.equal(name.parentElement.style.display, "block");
+    assert.equal(name.parentElement.hidden, false);
     assert.equal(name.required, true);
     fields.Folder.value = "f1";
     fields.Folder.onchange();
-    assert.equal(name.parentElement.style.display, "none");
+    assert.equal(name.parentElement.hidden, true);
     assert.equal(name.required, false);
     fields.Folder.value = "";
     fields.Folder.onchange();
-    assert.equal(name.parentElement.style.display, "none");
+    assert.equal(name.parentElement.hidden, true);
 });
 
 
@@ -538,11 +540,11 @@ test("deleting a guide asks first, preserves selection on cancel/error, and rese
         row.children[1].children[1].dispatch("click");
         return formFields(s.document);
     };
-    let { form, dialog, status } = await openDelete();
-    assert.match(form.children[1].textContent, /removes its saved guidance/);
+    let { form, dialog, status, description } = await openDelete();
+    assert.match(description.textContent, /removes its saved guidance/);
     assert.equal(form.children.at(-1).children[0].focused, true);
     assert.equal(form.children.at(-1).children[1].textContent, "Delete");
-    assert.match(form.children.at(-1).children[1].style.cssText, /background:#a52630/);
+    assert.match(dialog.className, /goat-dialog--danger/);
     assert.equal(s.calls.some((call) => call.options?.method === "DELETE"), false);
     dialog.close(); // Escape has the same native close lifecycle.
     assert.equal(s.widget.value, "Custom:one");
@@ -572,8 +574,8 @@ test("folder deletion confirms that guides are kept and moves their stable IDs t
     await s.open();
     s.widget.value = "Custom:one";
     s.menu().rows[2].children[1].children[1].dispatch("click");
-    const { form } = formFields(s.document);
-    assert.match(form.children[1].textContent, /guides will be kept in the main list/);
+    const { form, description } = formFields(s.document);
+    assert.match(description.textContent, /guides will be kept in the main list/);
     s.response({ ...s.initial, folders: [], guides: [{ ...s.initial.guides[0], folder: "" }] });
     await submit(form);
     const request = s.calls.find((call) => call.options?.method === "DELETE");
@@ -660,7 +662,7 @@ test("custom action buttons activate with Enter and Space without invoking the r
     remove.dispatch("keyup", { key: " " });
     assert.equal(parent.current_submenu, undefined);
     assert.equal(parent.closed, true);
-    assert.equal(formFields(s.document).form.children[0].textContent, "Delete folder?");
+    assert.equal(formFields(s.document).title.textContent, "Delete folder?");
     assert.equal(s.calls.some((call) => call.options?.method === "DELETE"), false);
     assert.equal(s.widget.value, "None");
 });

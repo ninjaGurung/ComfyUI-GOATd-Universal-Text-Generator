@@ -15,9 +15,10 @@ function mockDocument() {
         close() { this.open = false; this.listeners.close?.(); }
         remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
         focus() {}
+        select() { this.selected = true; }
         scrollIntoView() {}
     }
-    return { createElement: (tag) => new Element(tag), body: new Element("body") };
+    return { createElement: (tag) => new Element(tag), head: new Element("head"), body: new Element("body") };
 }
 
 function setup(fetchApi = async () => ({ ok: true, json: async () => ({ models: ["z", "a", "z"] }) }), nativeModel = false) {
@@ -25,11 +26,12 @@ function setup(fetchApi = async () => ({ ok: true, json: async () => ({ models: 
     const refreshed = [];
     const document = mockDocument();
     const context = { app: { registerExtension(value) { extension = value; } }, goatFetch: fetchApi, keyReference: async (values) => values.api_key, keyValue: (widget) => widget?.value ?? "", refreshContextControls: (node) => refreshed.push(node), AbortController, LiteGraph: {}, document, crypto: {} };
+    vm.runInNewContext(readFileSync(new URL("../web/dialogs.js", import.meta.url), "utf8").replace(/^export /gm, ""), context);
     const source = readFileSync(new URL("../web/settings.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
     vm.runInNewContext(source, context);
     class Node {
         constructor() {
-            this.widgets = Object.entries({ provider: "OpenRouter", model: "custom", api_key: "secret-key", api_key_env: "SECRET_ENV", base_url: "", thinking: "auto", reasoning_effort: "auto", seed: 1, control_after_generate: "fixed", json_output: false, context_window: 0, temperature: 0.7, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1, frequency_penalty: 0, presence_penalty: 0, max_output_tokens: 1024, timeout_seconds: 120, stop_sequences: "", force_regenerate: false, video_mode: "auto", video_frame_count: 0, remember_context: false, unload_model: true })
+            this.widgets = Object.entries({ provider: "OpenRouter", model: "custom", api_key: "secret-key", api_key_env: "SECRET_ENV", base_url: "", thinking: "auto", reasoning_effort: "auto", seed: 1, control_after_generate: "fixed", json_output: false, context_window: 0, temperature: 0.7, top_p: -1, top_k: -1, min_p: -1, repetition_penalty: -1, frequency_penalty: 0, presence_penalty: 0, max_output_tokens: 1024, timeout_seconds: 120, stop_sequences: "", force_regenerate: false, video_mode: "auto", video_frame_count: 0, remember_context: false, unload_model: true, negative_prompt: false })
                 .map(([name, value]) => ({ name, value, type: "string", computeSize: () => [300, 20], draw: nativeModel && name === "model" ? undefined : () => {}, drawWidget: nativeModel === true ? () => {} : undefined }));
             this.size = [300, 300];
         }
@@ -121,7 +123,10 @@ function openEditor(widget, document) {
     pointer.onClick();
     const dialog = document.body.children.at(-1);
     const form = dialog.children[0];
-    return { dialog, form, input: form.children[0].children[0], status: form.children[1], list: form.children[2] };
+    const [header, body, actions] = form.children;
+    const [field, models] = body.children;
+    return { dialog, form, actions, heading: header.children[0], input: field.children[0],
+        status: models?.children[0].children[0], list: models?.children[1].children[0] };
 }
 
 test("secret editors render masked and preserve entered values and widget order", () => {
@@ -251,6 +256,9 @@ test("model picker filters visible options, supports keyboard selection and cust
     await node.widgets.at(-2).callback();
     let editor = openEditor(widget("model"), document);
     assert.equal(editor.input.value, "custom");
+    assert.equal(editor.input.selected, true);
+    assert.equal(editor.dialog.attributes["aria-labelledby"], editor.heading.id);
+    assert.equal(editor.actions.children[1].textContent, "Use model");
     assert.equal(editor.input.attributes.role, "combobox");
     assert.deepEqual(editor.list.children.map((option) => option.textContent), ["a", "z"]);
     assert.match(editor.status.textContent, /2 of 2/);
@@ -264,7 +272,11 @@ test("model picker filters visible options, supports keyboard selection and cust
     assert.equal(widget("model").value, "z");
     assert.equal(document.body.children.length, 0);
     editor = openEditor(widget("model"), document);
+    assert.equal(editor.list.children[1].attributes["aria-current"], "true");
     editor.input.value = "my-custom-model";
+    editor.input.oninput();
+    assert.equal(editor.list.hidden, true);
+    assert.equal(editor.input.attributes["aria-expanded"], "false");
     editor.form.onsubmit();
     assert.equal(widget("model").value, "my-custom-model");
     editor.dialog.close();
@@ -281,6 +293,7 @@ test("secret edits use password input, refresh once on commit, and redact provid
     });
     let editor = openEditor(widget("api_key"), document);
     assert.equal(editor.input.type, "password");
+    assert.equal(editor.actions.children[1].textContent, "Save key");
     assert.equal(calls, 0);
     editor.form.onsubmit();
     editor.dialog.close();
@@ -425,4 +438,15 @@ test("disabled context remembers each provider's last custom limit without persi
     assert.equal(widget("context_window").value, 1024);
     assert.equal(JSON.stringify(node.properties ?? {}), "{}");
     node.onRemoved();
+});
+
+test("Negative Prompt is visible in basic settings and refreshes connected generators", () => {
+    const { node, widget, refreshed } = setup();
+    const toggle = widget("negative_prompt");
+    assert.ok(!toggle.hidden);
+    assert.equal(toggle.value, false);
+    refreshed.length = 0;
+    toggle.value = true;
+    toggle.callback(true);
+    assert.deepEqual(refreshed, [node]);
 });

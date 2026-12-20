@@ -3,7 +3,7 @@ import vm from "node:vm";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-function setup() {
+function setup(navigator = {}) {
     class Element {
         constructor(tag) { this.tagName = tag.toUpperCase(); this.style = {}; this.children = []; this.attributes = {}; this.offsetHeight = 240; }
         appendChild(child) { child.remove(); this.children.push(child); child.parentElement = this; return child; }
@@ -22,8 +22,8 @@ function setup() {
     const synced = [];
     let scheduled;
     const source = readFileSync(new URL("../web/goat_text_generator.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
-    const LiteGraph = { vueNodesMode: false, INPUT: 1 };
-    const context = { document, Event, setTimeout, clearTimeout, LiteGraph,
+    const LiteGraph = { vueNodesMode: false, INPUT: 1, NODE_SLOT_HEIGHT: 20 };
+    const context = { document, navigator, Event, setTimeout, clearTimeout, LiteGraph,
         app: { registerExtension(value) { extension = value; } },
         ComfyWidgets: { STRING(node, name) { const widget = node.textWidget(name); node.widgets.push(widget); return { widget }; } },
         setupGuideMenu() {}, removeGuideMenu() {}, mountTagSuggestions(node, widget) { synced.push(widget.name); }, removeTagSuggestions() {},
@@ -44,6 +44,7 @@ function setup() {
         setSize(size) { this.size = size; }
         setDirtyCanvas() {}
         getInputLink(index) { return this.inputs[index]?.link; }
+        addInput(name, type, options) { this.inputs.push({ name, type, ...options }); this.onInputAdded(); }
         removeInput(index) { this.inputs.splice(index, 1); }
         onConnectionsChange(type, index, connected, link, input) {
             if (!input) return;
@@ -112,6 +113,24 @@ test("saved heights restore and resize handles support keyboard adjustment", () 
     assert.equal(widget("generated_text").computeSize(560)[1], 400);
 });
 
+test("configured workflows migrate superseded image guides", () => {
+    const { node, widget } = setup();
+    for (const [previous, current] of [
+        ["MiniMax H3 - Image Edit", "MiniMax H3 - Image"],
+        ["MiniMax H3 - Text 2 Image", "MiniMax H3 - Image"],
+        ["Ideogram 4.6 - T2I", "Ideogram 4.6"],
+        ["Ideogram 4.6 - Image Edit", "Ideogram 4.6"],
+        ["GPT Image 2.5", "GPT Image 2.6"],
+    ]) {
+        widget("prompt_guide").value = previous;
+        node.configure({ size: node.size });
+        assert.equal(widget("prompt_guide").value, current);
+    }
+    widget("prompt_guide").value = "MiniMax H3 - Ref2V";
+    node.configure({ size: node.size });
+    assert.equal(widget("prompt_guide").value, "MiniMax H3 - Ref2V");
+});
+
 test("wrapped textarea values and clear controls stay bound to the original input", () => {
     const { widget } = setup();
     const area = widget("prompt_idea");
@@ -146,12 +165,41 @@ test("loading a workflow drops unused legacy context sockets and keeps its refer
     ];
     node.configure({ size: [600, 950] });
     flushFrame();
-    assert.deepEqual(node.inputs, [image, spare, settings]);
+    const [, mask, , spareMask] = node.inputs;
+    assert.deepEqual(node.inputs, [image, mask, spare, spareMask, settings]);
+    assert.equal(mask.name, "masks.mask1");
+    assert.equal(mask.type, "MASK");
+    assert.equal(spareMask.name, "masks.mask2");
+    assert.ok(mask.pos[0] > image.pos[0]);
+    assert.ok(mask.pos[1] - image.pos[1] < spare.pos[1] - mask.pos[1]);
+});
+
+test("disconnecting one image keeps later pairs and saved masks on the same index", () => {
+    const { node, flushFrame, LiteGraph } = setup();
+    node.inputs = [{ name: "images.image1" }, { name: "images.image2", link: 2 }, { name: "masks.mask2", link: 3 }];
+    node.onConnectionsChange(LiteGraph.INPUT, 0, false, null, node.inputs[0]);
+    flushFrame();
+    assert.deepEqual(node.notified, []);
+    assert.deepEqual(node.inputs.map((input) => input.name), [
+        "images.image1", "masks.mask1", "images.image2", "masks.mask2", "images.image3", "masks.mask3",
+    ]);
+    assert.equal(node.inputs[3].link, 3);
+    node.inputs = JSON.parse(JSON.stringify(node.inputs));
+    node.configure({ size: [600, 950] });
+    flushFrame();
+    assert.equal(node.inputs.length, 6);
+    assert.equal(node.inputs[3].link, 3);
+    for (const index of [2, 3]) {
+        node.inputs[index].link = null;
+        node.onConnectionsChange(LiteGraph.INPUT, index, false, null, node.inputs[index]);
+        flushFrame();
+    }
+    assert.deepEqual(node.inputs.map((input) => input.name), ["images.image1", "masks.mask1"]);
 });
 
 test("classic DOM panels use the node width after switching renderers", () => {
     const { widget, LiteGraph } = setup();
-    for (const name of ["prompt_idea", "system_prompt", "generated_text"]) {
+    for (const name of ["prompt_idea", "system_prompt", "generated_text", "negative_prompt"]) {
         const area = widget(name);
         area.width = 300;
         LiteGraph.vueNodesMode = true;
@@ -189,7 +237,7 @@ test("reference ordering keeps numeric groups and link assignments together", ()
         { name: "prompt_idea", widget: { name: "prompt_idea" } },
         { name: "images.image1" }, { name: "videos.video1" }, { name: "audios.audio1" },
         { name: "images.image10" }, { name: "images.image2" },
-        { name: "clip" }, { name: "settings" }, { name: "videos.video2" },
+        { name: "clip" }, { name: "settings" }, { name: "videos.video2" }, { name: "masks.mask2" },
     ];
     node.graph = { links: new Map(), floatingLinks: new Map() };
     const assigned = new Map();
@@ -203,11 +251,41 @@ test("reference ordering keeps numeric groups and link assignments together", ()
     node.graph.floatingLinks.set(20, floating);
     orderInputs(node);
     assert.deepEqual(node.inputs.map((input) => input.name), [
-        "prompt_idea", "images.image1", "images.image2", "images.image10",
+        "prompt_idea", "images.image1", "images.image2", "masks.mask2", "images.image10",
         "videos.video1", "videos.video2", "audios.audio1", "clip", "settings",
     ]);
     for (const [name, link] of assigned) assert.equal(node.inputs[link.target_slot].name, name);
     assert.equal(node.inputs[floating.target_slot].name, "images.image10");
     orderInputs(node);
     for (const [name, link] of assigned) assert.equal(node.inputs[link.target_slot].name, name);
+});
+
+test("negative preview scrolls, copies, restores and clears independently of Output", async () => {
+    let copied;
+    const { node, widget } = setup({ clipboard: { writeText(text) { copied = text; } } });
+    const area = widget("negative_prompt");
+    assert.equal(node.widgets.indexOf(area), node.widgets.indexOf(widget("generated_text")) + 1);
+    assert.equal(area.hidden, true);
+    assert.equal(area.computeSize(560)[1], -4);
+    assert.equal(area.serialize, false);
+    const [header, textarea] = area.element.children;
+    assert.equal(textarea.readOnly, true);
+    assert.equal(textarea.style.overflowY, "auto");
+    assert.equal(textarea.attributes["data-capture-wheel"], "true");
+    const [title, clear, copy] = header.children;
+    assert.equal(title.textContent, "Negative Prompt");
+    node.onExecuted({ text: ["Portrait"], negative_prompt: ["blur", "watermark"] });
+    area.value = "";
+    node.onConfigure();
+    assert.equal(textarea.value, "blur\n\nwatermark");
+    await copy.onclick(pointer(0));
+    assert.equal(copied, textarea.value);
+    clear.onclick(pointer(0));
+    assert.equal(area.value, "");
+    assert.equal(node.properties.goat_negative_prompt, "");
+    assert.equal(widget("generated_text").value, "Portrait");
+    node.onExecuted({ text: ["Landscape"], negative_prompt: ["fog"] });
+    node.onExecuted({ text: ["New output"] });
+    assert.equal(area.value, "");
+    assert.equal(node.properties.goat_negative_prompt, "");
 });

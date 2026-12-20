@@ -2,6 +2,7 @@ import ast
 import json
 from collections import OrderedDict
 from hashlib import sha256
+from math import gcd
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -12,6 +13,7 @@ import os
 from urllib.parse import urlsplit
 
 import requests
+from test_new_guides import guides
 from test_security import security
 
 
@@ -19,6 +21,7 @@ from test_security import security
 SOURCE = ast.parse((Path(__file__).resolve().parents[1] / "llm_node.py").read_text(encoding="utf-8"))
 NAMES = {"PROVIDERS", "REASONING_EFFORTS", "_SUMMARY_PROMPT", "_history_tokens", "_compact_history", "_context_tokens", "_transcript", "_ConversationMemory", "_endpoint", "_resolve_key", "_lm_studio_reasoning", "_payload", "_answer", "_error_detail", "_local_clip_name"}
 namespace = dict(OrderedDict=OrderedDict, sha256=sha256, Lock=Lock, monotonic=monotonic, urlsplit=urlsplit, os=os, json=json, requests=requests, parse_stop_sequences=lambda value: [], is_loopback=security.is_loopback, session_keys=security.SessionKeys())
+namespace.update(gcd=gcd, TAGGED_VIDEO_GUIDES=guides.TAGGED_VIDEO_GUIDES)
 definitions = [node for node in SOURCE.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in NAMES or isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in NAMES for target in node.targets)]
 exec(compile(ast.Module(body=definitions, type_ignores=[]), "llm_node.py", "exec"), namespace)
 for class_name, method_name in (("UniversalLLM", "generate"), ("GOATUniversalTextGenerator", "execute"), ("GOATUniversalTextGenerator", "fingerprint_inputs")):
@@ -178,7 +181,7 @@ class GeneratorContextTests(unittest.TestCase):
         namespace["_CONTEXT_MEMORY"] = namespace["_ConversationMemory"]()
         self.generate = Mock(return_value=("answer",))
         namespace["UniversalLLM"] = SimpleNamespace(generate=self.generate)
-        namespace["io"] = SimpleNamespace(NodeOutput=lambda text, info, ui: SimpleNamespace(text=text, info=info, ui=ui))
+        namespace["io"] = SimpleNamespace(NodeOutput=lambda text, info, negative, ui: SimpleNamespace(text=text, info=info, ui=ui))
         namespace["ui"] = SimpleNamespace(PreviewText=lambda text: {"text": (text,)})
 
     def execute(self, **kwargs):
