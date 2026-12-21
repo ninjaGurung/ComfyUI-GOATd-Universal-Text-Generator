@@ -9,6 +9,7 @@ import "./settings.js";
 import "./context.js";
 
 const generatorTypes = new Set(["GOATUniversalTextGenerator", "UniversalLLM"]);
+const socketlessInputs = new Set(["context_session", "context_reset", "negative_before_info"]);
 const inputOrderPending = Symbol("goatInputOrderPending");
 const configuringInputs = Symbol("goatConfiguringInputs");
 const textAreaControl = Symbol("goatTextArea");
@@ -112,10 +113,10 @@ function scheduleInputOrder(node) {
     if (node[inputOrderPending] != null) return;
     node[inputOrderPending] = requestAnimationFrame(() => {
         try {
-            // Older workflows saved sockets for these hidden context widgets.
+            // Classic can create sockets for hidden widgets at the top of the node.
             for (let index = node.inputs.length - 1; index >= 0; index--) {
                 const { name } = node.inputs[index];
-                if ((name === "context_session" || name === "context_reset") && !hasInputLink(node, index)) {
+                if (socketlessInputs.has(name) && !hasInputLink(node, index)) {
                     node.removeInput(index);
                 }
             }
@@ -258,7 +259,11 @@ function setupTextArea(node, widget, defaultHeight) {
     };
     let height = defaultHeight;
     widget.options.getMinHeight = widget.options.getMaxHeight = () => height;
-    widget.computeSize = (width) => [width, widget.hidden ? -4 : height];
+    widget.computeSize = (width) => {
+        // A linked editor still needs a row for its socket, clear of the next DOM panel.
+        if (widget.connectionSuppressed) return [width, LiteGraph.NODE_WIDGET_HEIGHT];
+        return [width, widget.hidden ? -4 : height];
+    };
     function setHeight(value, save = false) {
         if (!Number.isFinite(value)) return;
         const previous = height;
@@ -398,9 +403,22 @@ app.registerExtension({
         };
 
         const onDrawForeground = nodeType.prototype.onDrawForeground;
-        nodeType.prototype.onDrawForeground = function () {
+        nodeType.prototype.onDrawForeground = function (ctx) {
             const result = onDrawForeground?.apply(this, arguments);
             syncTextAreas(this);
+            // Classic skips the native row label for custom DOM widgets.
+            if (!LiteGraph.vueNodesMode && !this.flags?.collapsed) {
+                for (const widget of this.widgets) {
+                    if (!widget[textAreaControl] || !widget.connectionSuppressed) continue;
+                    ctx.save();
+                    ctx.fillStyle = LiteGraph.WIDGET_TEXT_COLOR || "#ddd";
+                    ctx.font = "12px sans-serif";
+                    ctx.textAlign = "left";
+                    ctx.textBaseline = "middle";
+                    ctx.fillText(areaTitles[widget.name], LiteGraph.NODE_SLOT_HEIGHT, widget.y + LiteGraph.NODE_SLOT_HEIGHT / 2);
+                    ctx.restore();
+                }
+            }
             return result;
         };
 

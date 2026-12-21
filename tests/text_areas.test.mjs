@@ -23,7 +23,7 @@ function setup(navigator = {}) {
     const synced = [];
     let scheduled;
     const source = readFileSync(new URL("../web/goat_text_generator.js", import.meta.url), "utf8").replace(/^import .*;\r?\n/gm, "");
-    const LiteGraph = { vueNodesMode: false, INPUT: 1, NODE_SLOT_HEIGHT: 20 };
+    const LiteGraph = { vueNodesMode: false, INPUT: 1, NODE_SLOT_HEIGHT: 20, NODE_WIDGET_HEIGHT: 20 };
     const context = { document, navigator, Event, setTimeout, clearTimeout, LiteGraph,
         app: { registerExtension(value) { extension = value; } },
         ComfyWidgets: { STRING(node, name) { const widget = node.textWidget(name); node.widgets.push(widget); return { widget }; } },
@@ -85,6 +85,25 @@ test("text panels mount before drawing and reserve their own headers and resize 
     }
     assert.equal(widget("generated_text").element.children[1].readOnly, true);
     assert.equal(node.widgets[2].name, "prompt_guide");
+});
+
+test("linked prompt sockets keep a clickable row above the next editor and restore their height", () => {
+    const { node, widget, LiteGraph } = setup();
+    const labels = [];
+    const ctx = { save() {}, restore() {}, fillText(text, x, y) { labels.push([text, y]); } };
+    for (const name of ["prompt_idea", "system_prompt"]) {
+        const area = widget(name);
+        const height = area.computeSize(560)[1];
+        // LiteGraph reports linked controls as hidden while retaining their input row.
+        area.connectionSuppressed = area.hidden = true;
+        area.y = 160;
+        assert.equal(area.computeSize(560)[1], LiteGraph.NODE_WIDGET_HEIGHT);
+        node.onDrawForeground(ctx);
+        area.connectionSuppressed = area.hidden = false;
+        assert.equal(area.computeSize(560)[1], height);
+    }
+    assert.deepEqual(labels, [["Prompt Idea", 170], ["System Prompt", 170]]);
+    assert.equal(widget("negative_prompt").computeSize(560)[1], -4);
 });
 
 test("dragging one text area at 50% zoom leaves the other heights and node position alone", () => {
@@ -153,6 +172,24 @@ test("connections, configure and re-add refresh reference tags without canvas dr
         synced.length = 0;
         refresh();
         assert.deepEqual(synced, ["prompt_idea", "system_prompt"]);
+    }
+});
+
+test("hidden output ordering never leaves a Boolean socket above image1 on creation or reload", () => {
+    const { node, flushFrame } = setup();
+    const order = { name: "negative_before_info", hidden: true, value: true };
+    node.widgets.push(order);
+    const layout = { name: "use_layout_aspect_ratio", type: "BOOLEAN", widget: { name: "use_layout_aspect_ratio" } };
+    const image = { name: "images.image1", type: "IMAGE", link: 7 };
+    node.inputs = [layout, image];
+    for (const restore of [false, true]) {
+        node.inputs.push({ name: order.name, type: "BOOLEAN", widget: { name: order.name }, pos: [10, 10] });
+        if (restore) node.configure({ size: node.size });
+        else node.onAdded();
+        flushFrame();
+        assert.deepEqual(node.inputs.map(input => input.name), [layout.name, image.name, "masks.mask1", "images.image2", "masks.mask2"]);
+        assert.equal(node.getInputLink(1), 7);
+        assert.equal(node.widgets.find(widget => widget.name === order.name).value, true);
     }
 });
 
