@@ -14,6 +14,20 @@ const configuringInputs = Symbol("goatConfiguringInputs");
 const textAreaControl = Symbol("goatTextArea");
 const copyResetTimer = Symbol("goatCopyResetTimer");
 const areaTitles = { prompt_idea: "Prompt Idea", system_prompt: "System Prompt", generated_text: "Output", negative_prompt: "Negative Prompt" };
+const aspectRatios = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "5:7", "7:5", "9:16", "16:9", "9:21", "21:9", "1:2", "2:1", "1:3", "3:1"];
+
+function syncAspectReference(node) {
+    const widget = node.widgets?.find((item) => item.name === "aspect_reference");
+    if (!widget || app.configuringGraph) return;
+    const connected = node.inputs.flatMap((input, index) => {
+        const match = /^images\.(image\d+)$/.exec(input.name);
+        return match && node.isInputConnected(index) ? [`@${match[1]}`] : [];
+    });
+    widget.options.values = ["None", ...connected, ...aspectRatios];
+    const saved = String(widget.value ?? "").trim();
+    const value = /^@?image\d+$/i.test(saved) ? "@" + saved.toLowerCase().replace(/^@/, "") : saved;
+    widget.value = widget.options.values.includes(value) ? value : "None";
+}
 
 function hasInputLink(node, index) {
     return node.getInputLink(index) || [...(node.graph?.floatingLinks?.values() ?? [])]
@@ -116,6 +130,7 @@ function scheduleInputOrder(node) {
                 if (link) node.onConnectionsChange(LiteGraph.INPUT, index, true, link, input);
             }
             orderGeneratorInputs(node);
+            syncAspectReference(node);
         } finally {
             node[inputOrderPending] = null;
         }
@@ -222,10 +237,11 @@ function setupTextArea(node, widget, defaultHeight) {
     handle.appendChild(grip);
     Object.assign(textarea.style, {
         flex: "1 1 0", width: "100%", height: "0", minHeight: "0", margin: "0",
-        boxSizing: "border-box", resize: "none", overflowY: "auto",
+        boxSizing: "border-box", resize: "none", overflowY: "auto", overscrollBehavior: "contain",
     });
     textarea.setAttribute("aria-label", areaTitles[widget.name]);
     textarea.setAttribute("data-capture-wheel", "true");
+    textarea.setAttribute("data-goat-textarea", "true");
     panel.append(header, textarea, handle);
     // A custom DOM type keeps the same controls in classic and Nodes 2.0.
     widget.type = "goat_text_area";
@@ -295,7 +311,6 @@ function restorePreview(node, name) {
         widget.options.serialize = false;
         widget.serialize = false;
         widget.element.readOnly = true;
-        widget.element.setAttribute("data-goat-preview", "true");
         widget.element.placeholder = "Generated text appears here after execution.";
         setupTextArea(node, widget, name === "negative_prompt" ? 160 : 320);
         if (name === "negative_prompt") {
@@ -313,10 +328,10 @@ app.registerExtension({
         const style = document.createElement("style");
         style.textContent = '[data-node-type="GOATUniversalTextGenerator"] .lg-slot--input[data-slot-type="MASK"] { position: relative; left: 10px; top: -4px; }';
         document.head.append(style);
-        // Nodes 2.0 captures wheel events before unfocused textareas receive them.
+        // Keep the canvas from handling wheel events over scrollable text areas.
         document.addEventListener("wheel", (event) => {
             const area = event.target;
-            if (LiteGraph.vueNodesMode && area.dataset?.goatPreview && !event.ctrlKey && !event.metaKey
+            if (area.dataset?.goatTextarea && !event.ctrlKey && !event.metaKey
                 && event.deltaY && area.scrollHeight > area.clientHeight) {
                 event.stopPropagation();
             }
@@ -328,6 +343,13 @@ app.registerExtension({
         if (nodeData.name === "GOATUniversalTextGenerator") previews.negative_prompt = "negative_prompt";
 
         if (nodeData.name === "GOATUniversalTextGenerator") {
+            // Keep the backend STRING input so saved text values and string links still work.
+            const optional = nodeData.input?.optional;
+            if (optional?.aspect_reference) {
+                optional.aspect_reference = ["COMBO", {
+                    ...optional.aspect_reference[1], options: ["None", ...aspectRatios], default: "None",
+                }];
+            }
             const configure = nodeType.prototype.configure;
             nodeType.prototype.configure = function () {
                 this[configuringInputs] = true;
@@ -343,6 +365,10 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const result = onNodeCreated?.apply(this, arguments);
             if (nodeData.name === "GOATUniversalTextGenerator") {
+                const aspect = this.inputs.find((input) => input.name === "aspect_reference");
+                if (aspect) aspect.type = "STRING";
+                const reference = this.widgets.find((widget) => widget.name === "aspect_reference");
+                if (reference) reference.serializeValue = () => reference.value === "None" ? "" : reference.value;
                 const connectionsChanged = this.onConnectionsChange;
                 // Saved media slots also receive notifications during graph link realignment.
                 this.onConnectionsChange = function (type, slot, connected) {
@@ -383,6 +409,7 @@ app.registerExtension({
             const result = onAdded?.apply(this, arguments);
             syncTextAreas(this);
             setupGuideMenu(this.widgets?.find((widget) => widget.name === "prompt_guide"), this);
+            if (nodeData.name === "GOATUniversalTextGenerator") scheduleInputOrder(this);
             return result;
         };
 

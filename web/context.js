@@ -29,6 +29,33 @@ function ensureSession(node) {
     }
 }
 
+function syncOutputs(node, enabled) {
+    const order = node.widgets.find((widget) => widget.name === "negative_before_info");
+    const slot = node.outputs.findIndex((output) => output.name === "Negative prompt");
+    if (enabled && slot < 0) node.addOutput("Negative prompt", "STRING");
+    if (!enabled && slot >= 0) {
+        node.removeOutput(slot);
+        node.outputs[1].slot_index = 1;
+    }
+    // The running backend may still have the original fixed output order until restart.
+    if (!order) return;
+    if (enabled && node.outputs[2]?.name === "Negative prompt") {
+        const [, info, negative] = node.outputs;
+        node.outputs.splice(1, 2, negative, info);
+        negative.slot_index = 1;
+        info.slot_index = 2;
+        // Link membership is derived from origin_slot, including when restoring old workflows.
+        for (const links of [node.graph.links, node.graph.floatingLinks]) {
+            for (const link of links?.values() ?? []) {
+                if (link.origin_id === node.id && (link.origin_slot === 1 || link.origin_slot === 2)) {
+                    link.origin_slot = 3 - link.origin_slot;
+                }
+            }
+        }
+    }
+    order.value = enabled;
+}
+
 function updateLayout(node, resize = true) {
     const state = node[stateKey];
     if (node.widgets.at(-1) !== state.footer) {
@@ -40,10 +67,7 @@ function updateLayout(node, resize = true) {
     const negative = node.widgets.find((widget) => widget.name === "negative_prompt");
     const showNegative = settings.find((widget) => widget.name === "negative_prompt")?.value === true;
     if (node.graph && !app.configuringGraph) {
-        // Keep the original two slot indices stable for existing workflows.
-        const slot = node.outputs.findIndex((output) => output.name === "Negative prompt");
-        if (showNegative && slot < 0) node.addOutput("Negative prompt", "STRING");
-        else if (!showNegative && slot >= 0) node.removeOutput(slot);
+        syncOutputs(node, showNegative);
     }
     let delta = 0;
     if (negative && negative.hidden === showNegative) {
@@ -121,7 +145,9 @@ app.registerExtension({
             const session = this.widgets.find((widget) => widget.name === "context_session");
             const reset = this.widgets.find((widget) => widget.name === "context_reset");
             session.value ||= createSession();
-            for (const widget of [session, reset]) {
+            const order = this.widgets.find((widget) => widget.name === "negative_before_info");
+            if (order) order.serializeValue = () => this.outputs[1]?.name === "Negative prompt";
+            for (const widget of [session, reset, order].filter(Boolean)) {
                 widget.hidden = true;
                 widget.computeSize = () => [0, -4];
                 widget.draw = () => {};

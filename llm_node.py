@@ -684,7 +684,8 @@ class GOATUniversalTextGenerator(io.ComfyNode):
                 io.Int.Input("layout_width", optional=True, default=1024, min=1, advanced=True, tooltip="Target canvas width for a linked MOSS Image layout."),
                 io.Int.Input("layout_height", optional=True, default=1024, min=1, advanced=True, tooltip="Target canvas height for a linked MOSS Image layout."),
                 io.Boolean.Input("use_layout_aspect_ratio", display_name="Use Layout Aspect Ratio", optional=True, default=False, advanced=True, tooltip="Use layout width and height as the requested output shape for prompt writing, even without boxes."),
-                io.String.Input("aspect_reference", display_name="Aspect Reference", optional=True, default="", dynamic_prompts=False, advanced=True, tooltip="Optional connected image socket, such as image2, to match its aspect ratio. Used when Use Layout Aspect Ratio is off."),
+                io.String.Input("aspect_reference", display_name="Aspect Reference", optional=True, default="", dynamic_prompts=False, advanced=True, tooltip="Choose a connected image or a width:height preset for prompt framing. Use Layout Aspect Ratio takes precedence."),
+                io.Boolean.Input("negative_before_info", optional=True, default=False, socketless=True),
             ],
             outputs=[
                 io.String.Output("text", display_name="Positive prompt"),
@@ -698,7 +699,7 @@ class GOATUniversalTextGenerator(io.ComfyNode):
         return float("nan") if isinstance(settings, dict) and (settings.get("force_regenerate", False) or settings.get("context_window", 0) > 0) else ""
 
     @classmethod
-    def execute(cls, prompt_idea, system_prompt, prompt_guide, settings, clip=None, images=None, videos=None, audios=None, context_session="", context_reset=0, masks=None, layout_elements=None, layout_width=1024, layout_height=1024, use_layout_aspect_ratio=False, aspect_reference=""):
+    def execute(cls, prompt_idea, system_prompt, prompt_guide, settings, clip=None, images=None, videos=None, audios=None, context_session="", context_reset=0, masks=None, layout_elements=None, layout_width=1024, layout_height=1024, use_layout_aspect_ratio=False, aspect_reference="", negative_before_info=False):
         if not isinstance(settings, dict):
             raise ValueError("Connect GOAT'd Text Generator Settings 🐐 to settings.")
         fields = [field for field in GOATTextGeneratorSettings.define_schema().inputs if field.id != "remember_context"]
@@ -747,22 +748,31 @@ class GOATUniversalTextGenerator(io.ComfyNode):
         identity = sha256(repr((settings["provider"], settings["model"], settings["base_url"], settings.get("json_output", False), system, id(clip) if clip is not None else None)).encode("utf-8")).hexdigest()
         if layout:
             system += layout_instructions(prompt_guide, layout, layout_width, layout_height)
-        if use_layout_aspect_ratio or aspect_reference.strip():
-            width, height = layout_width, layout_height
-            source = "the requested output dimensions"
-            if not use_layout_aspect_ratio:
-                name = aspect_reference.strip().removeprefix("@")
-                image = (images or {}).get(name)
-                if image is None or image.ndim != 4 or image.shape[0] < 1:
-                    raise ValueError("Aspect reference must name a connected IMAGE socket, such as image2.")
-                _, height, width, _ = image.shape
-                source = f"the selected reference @{name}"
-            if any(type(side) is not int or side < 1 for side in (width, height)):
-                raise ValueError("Use positive width and height for aspect-ratio guidance.")
-            divisor = gcd(width, height)
+        reference = aspect_reference.strip()
+        if use_layout_aspect_ratio or reference not in ("", "None"):
+            if not use_layout_aspect_ratio and ":" in reference:
+                sides = reference.split(":")
+                if len(sides) != 2 or not all(side.isdecimal() and len(side) <= 6 and int(side) > 0 for side in sides):
+                    raise ValueError("Choose a positive width:height aspect ratio.")
+                ratio = reference
+                source = "the selected aspect ratio"
+            else:
+                width, height = layout_width, layout_height
+                source = "the requested output dimensions"
+                if not use_layout_aspect_ratio:
+                    name = reference.removeprefix("@").lower()
+                    image = (images or {}).get(name)
+                    if image is None or image.ndim != 4 or image.shape[0] < 1:
+                        raise ValueError("Aspect reference must name a connected IMAGE socket, such as image2.")
+                    _, height, width, _ = image.shape
+                    source = f"the selected reference @{name}"
+                if any(type(side) is not int or side < 1 for side in (width, height)):
+                    raise ValueError("Use positive width and height for aspect-ratio guidance.")
+                divisor = gcd(width, height)
+                ratio = f"{width // divisor}:{height // divisor}"
+                source += f" ({width} × {height} pixels)"
             system += (
-                f"\n\nOutput framing context from {source} ({width} × {height} pixels). "
-                f"Compose for a {width // divisor}:{height // divisor} width-to-height ratio. "
+                f"\n\nOutput framing context from {source}. Compose for a {ratio} width-to-height ratio. "
                 "If the required schema has an output aspect-ratio field, use this ratio or the nearest supported preset. "
                 "Keep resolution and settings out of the caption unless the user requests them. "
                 "This context does not change any linked box coordinates."
@@ -829,8 +839,7 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             ):
                 validate_guide_plain_text(prompt_guide, text)
             if prompt_guide in ("SenseNova U1.6", "FLUX 3 Image Klein"):
-                image_count = sum(shape[0] for shape in guide_inputs["image_shapes"].values())
-                text = finalize_image_prompt(prompt_guide, text, json_output, image_count)
+                text = finalize_image_prompt(prompt_guide, text, json_output, guide_inputs["image_shapes"])
             elapsed = monotonic() - started
             used = _context_tokens(system + prompt_idea + text)
             if limit and context_session:
@@ -875,4 +884,7 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             preview["context_usage"] = [{"used": used, "limit": limit, "estimated": True}]
         if generate_negative:
             preview["negative_prompt"] = [negative]
-        return io.NodeOutput(text, json.dumps(info, ensure_ascii=False, indent=2), negative, ui=preview)
+        info_text = json.dumps(info, ensure_ascii=False, indent=2)
+        if negative_before_info:
+            return io.NodeOutput(text, negative, info_text, ui=preview)
+        return io.NodeOutput(text, info_text, negative, ui=preview)

@@ -270,21 +270,69 @@ def format_layout_prompt(guide_name, text, layout, json_output, width, height):
     return json.dumps({"prompt": prompt}, ensure_ascii=False) if json_output else prompt
 
 
+_ORDINALS = "first second third fourth fifth sixth seventh eighth ninth tenth".split()
+_QUOTED_COPY = r'''"(?:[^"\\]|\\.)*"|“[^”]*”|(?<!\w)‘[^’]*’|(?<!\w)'[^\n']*'(?!\w)'''
+_FLUX_SOURCE = re.compile(
+    _QUOTED_COPY + r'|\[\s*(?=[{\]])[\s\S]*'
+    r'|(?<![\w<@])(?:@(?P<socket>image\d+(?: image \d+/\d+)?)|ref_image_(?P<tag>\d{1,6})'
+    r'|(?:the\s+)?(?:reference\s+)?(?:image|picture|photo)\s*#?(?P<number>\d{1,6})(?!\s*[:.×/x]\s*\d)'
+    r'|(?:the\s+)?(?P<ordinal>' + "|".join(_ORDINALS) + r'|\d{1,6}(?:st|nd|rd|th))\s+(?:reference\s+)?(?:image|picture|photo))\b',
+    re.IGNORECASE,
+)
+
+
+def _flux_sources(prompt, image_shapes, image_count):
+    # Only a fully qualified batch label identifies a particular member.
+    sockets = {}
+    offset = 0
+    for name in sorted(image_shapes, key=lambda key: int(key[5:])):
+        count = image_shapes[name][0]
+        if count == 1:
+            sockets[name] = offset
+        else:
+            for member in range(count):
+                sockets[f"{name} image {member + 1}/{count}"] = offset + member
+        offset += count
+
+    def replace(match):
+        if not match.lastgroup:
+            return match[0]
+        value = match[match.lastgroup].lower()
+        if match.lastgroup == "socket":
+            index = sockets.get(value)
+        elif match.lastgroup == "tag":
+            index = int(value)
+        elif value in _ORDINALS:
+            index = _ORDINALS.index(value)
+        else:
+            index = int(value[:-2] if match.lastgroup == "ordinal" else value) - 1
+        if index is not None and 0 <= index < image_count:
+            return f"<ref_image_{index}>"
+        if match.lastgroup == "ordinal":
+            return f"image {index + 1}"
+        return match[0]
+
+    return _FLUX_SOURCE.sub(replace, prompt)
+
+
 def _validate_flux_layout(prompt, image_count):
     # Ignore quoted lettering, which can itself contain tags or brackets.
+    references = {f"ref_image_{i}" for i in range(image_count)}
     ids = []
     cited_sources = set()
-    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|<([A-Za-z][\w-]*_[0-9]+)>|\[\s*(?=[{\]])', prompt):
+    for match in re.finditer(_QUOTED_COPY + r'|<([A-Za-z][\w-]*_[0-9]+)>|\[\s*(?=[{\]])', prompt):
         if match[0].startswith("["):
             break
         if match[1] is None:
             continue
         if match[1].startswith("ref_image_"):
+            if match[1] not in references:
+                raise RuntimeError("FLUX caption refers to an unavailable source image.")
             cited_sources.add(match[1])
         else:
             ids.append(match[1])
     else:
-        if ids or cited_sources:
+        if ids:
             raise RuntimeError("FLUX layout IDs require a trailing JSON array. Regenerate the layout.")
         return
 
@@ -296,7 +344,6 @@ def _validate_flux_layout(prompt, image_count):
     if not ids or len(remaining) != len(ids) or len(rows) != len(ids):
         raise RuntimeError("Cite each FLUX layout ID exactly once and supply one row per ID.")
     edit = isinstance(rows[0], dict) and "from" in rows[0]
-    references = {f"ref_image_{i}" for i in range(image_count)} if edit else set()
     fields = {"id", "from", "src_bbox", "tgt_bbox", "desc"} if edit else {"id", "bbox", "desc"}
     for row in rows:
         if not isinstance(row, dict) or row.keys() != fields or not isinstance(row["desc"], str) or not row["desc"].strip():
@@ -317,16 +364,21 @@ def _validate_flux_layout(prompt, image_count):
             _validate_flux_box(row["src_bbox"])
         if row["from"] == "target" or row["tgt_bbox"] is not None:
             _validate_flux_box(row["tgt_bbox"])
-    if cited_sources:
+    if edit and cited_sources:
         raise RuntimeError("FLUX source references in the caption must match the edit table.")
 
 
-def finalize_image_prompt(guide_name, text, json_output, image_count):
+def finalize_image_prompt(guide_name, text, json_output, image_shapes):
     prompt = json.loads(text)["prompt"] if json_output else text
     if not prompt.strip():
         raise RuntimeError(f"{guide_name} returned an empty prompt. Regenerate it.")
     if guide_name == _FLUX3:
+        image_count = sum(shape[0] for shape in image_shapes.values())
+        original = prompt
+        prompt = _flux_sources(prompt, image_shapes, image_count)
         _validate_flux_layout(prompt, image_count)
+        if prompt != original:
+            return json.dumps({"prompt": prompt}, ensure_ascii=False) if json_output else prompt
     elif guide_name == _SENSENOVA:
         line = " ".join(part.strip() for part in prompt.splitlines() if part.strip())
         if line != prompt or len(text.splitlines()) > 1:
@@ -408,6 +460,8 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
                 number = len(pictures) + 1
                 if guide_name == _MINIMAX_IMAGE:
                     pictures.append(f"{label} corresponds to <Picture {number}>, aspect ratio {ratio}.")
+                elif guide_name == _FLUX3:
+                    pictures.append(f"{label} corresponds to <ref_image_{number - 1}>.")
                 else:
                     pictures.append(f"{label} corresponds to image {number}.")
     if guide_name in _STILL_IMAGE_GUIDES:
@@ -415,6 +469,8 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
         references += " Ignore video and audio. Examples are not supplied images."
         if pictures:
             mode = "Follow the Prompt Idea. Edit a base image, compose from the requested references, or write a standalone prompt if requested. The mapping above sets image numbers. The user assigns their roles. Omit socket tags from the result."
+            if guide_name == _FLUX3 and len(pictures) > 1:
+                mode += " In every multi-reference caption, use the exact source tokens mapped above for each source used, even without boxes. Keep their indices fixed regardless of mention order."
         else:
             mode = "T2I by default. For an explicit edit of a downstream image, use only details stated in the Prompt Idea. Never invent image references or claim to see a source."
         if json_output and guide_name == _FLUX2_KLEIN:

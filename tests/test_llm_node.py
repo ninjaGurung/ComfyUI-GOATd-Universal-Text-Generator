@@ -621,7 +621,7 @@ class UniversalLLMTests(unittest.TestCase):
         schema = Generator.GET_SCHEMA()
         self.assertEqual(schema.display_name, "GOAT'd Text Generator 🐐")
         self.assertTrue(schema.is_output_node)
-        self.assertEqual([field.id for field in schema.inputs], ["prompt_idea", "system_prompt", "prompt_guide", "images", "masks", "videos", "audios", "clip", "settings", "context_session", "context_reset", "layout_elements", "layout_width", "layout_height", "use_layout_aspect_ratio", "aspect_reference"])
+        self.assertEqual([field.id for field in schema.inputs], ["prompt_idea", "system_prompt", "prompt_guide", "images", "masks", "videos", "audios", "clip", "settings", "context_session", "context_reset", "layout_elements", "layout_width", "layout_height", "use_layout_aspect_ratio", "aspect_reference", "negative_before_info"])
         self.assertEqual(next(field for field in schema.inputs if field.id == "prompt_guide").default, "None")
         values = Settings.execute(provider="ComfyUI Local")[0]
         self.assertNotIn("prompt_idea", values)

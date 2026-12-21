@@ -18,14 +18,23 @@ function setup(crypto = webcrypto) {
             this.outputs = [{ name: "Positive prompt" }, { name: "info" }, { name: "Negative prompt" }];
             this.size = [560, 800];
             this.properties = { goat_generated_text: "Output" };
-            this.graph = { _nodes: [this] };
+            this.id = 5;
+            this.graph = { _nodes: [this], links: new Map(), floatingLinks: new Map() };
+            this.widgets.push({ name: "negative_before_info", value: false });
         }
         addWidget(type, name, value, callback, options) {
             return this.addCustomWidget({ type, name, value, callback, options });
         }
         addCustomWidget(widget) { this.widgets.push(widget); return widget; }
         addOutput(name, type) { this.outputs.push({ name, type }); }
-        removeOutput(index) { this.outputs.splice(index, 1); }
+        removeOutput(index) {
+            this.outputs.splice(index, 1);
+            for (const [id, link] of this.graph.links) {
+                if (link.origin_id !== this.id) continue;
+                if (link.origin_slot === index) this.graph.links.delete(id);
+                else if (link.origin_slot > index) link.origin_slot--;
+            }
+        }
         getInputNode() { return settings; }
         computeSize() { return [560, this.widgets.reduce((height, widget) => height + (widget.computeSize?.()[1] ?? 24) + 4, 0)]; }
         setSize(size) { this.size = size; }
@@ -149,6 +158,36 @@ test("restoring enabled memory preserves the saved node height", () => {
     assert.equal(node.size[1], savedHeight - 60);
 });
 
+test("restoring an older workflow preserves info and negative links when outputs move", async () => {
+    const { node, settings, app, refresh, widget } = setup();
+    const toggle = { name: "negative_prompt", value: true };
+    settings.widgets.push(toggle);
+    const info = { origin_id: node.id, origin_slot: 1 };
+    const negative = { origin_id: node.id, origin_slot: 2 };
+    const other = { origin_id: 42, origin_slot: 1 };
+    node.graph.links = new Map([[1, info], [2, negative], [3, other]]);
+    app.configuringGraph = true;
+    node.onConfigure();
+    app.configuringGraph = false;
+    await Promise.resolve();
+    refresh();
+    assert.equal(widget("negative_before_info").hidden, true);
+    assert.equal(widget("negative_before_info").value, true);
+    assert.equal(widget("negative_before_info").serializeValue(), true);
+    assert.equal(node.outputs[info.origin_slot].name, "info");
+    assert.equal(node.outputs[negative.origin_slot].name, "Negative prompt");
+    assert.equal(other.origin_slot, 1);
+    toggle.value = false;
+    refresh();
+    assert.equal(widget("negative_before_info").value, false);
+    assert.equal(widget("negative_before_info").serializeValue(), false);
+    assert.equal(info.origin_slot, 1);
+    assert.equal(node.graph.links.has(2), false);
+    toggle.value = true;
+    refresh();
+    assert.equal(info.origin_slot, 2);
+});
+
 test("negative preview follows rerouted settings with memory off and resets with context", () => {
     const { node, settings, refresh, widget } = setup();
     const area = { name: "negative_prompt", hidden: true, element: { style: {}, querySelector: () => null, dispatchEvent() {} },
@@ -163,7 +202,7 @@ test("negative preview follows rerouted settings with memory off and resets with
     toggle.value = true;
     refresh();
     assert.equal(area.hidden, false);
-    assert.deepEqual(node.outputs.map(({ name }) => name), ["Positive prompt", "info", "Negative prompt"]);
+    assert.deepEqual(node.outputs.map(({ name }) => name), ["Positive prompt", "Negative prompt", "info"]);
     assert.equal(area.element.style.display, "flex");
     assert.equal(node.size[1], height + 164);
     assert.equal(node.widgets.at(-1).name, "context_usage");

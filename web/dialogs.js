@@ -47,19 +47,19 @@ export function dialogActions(dialog, form, action) {
 
 const styles = `
 .goat-dialog {
-    color-scheme: light;
-    --panel: light-dark(#dce3ec, #283445);
-    --header: light-dark(#cdd8e6, #303f54);
-    --field: light-dark(#e7edf4, #202b3a);
-    --text: light-dark(#172b40, #f2f6fd);
-    --muted: light-dark(#485e72, #bac9db);
-    --line: light-dark(#64788f, #687d96);
-    --focus: light-dark(#1b65ae, #a4ceff);
-    --action: light-dark(#20568e, #a7d0ff);
-    --action-hover: light-dark(#184674, #c1deff);
-    --action-text: light-dark(#fff, #122841);
-    --highlight: light-dark(#c5d7eb, #394f6a);
-    --error: light-dark(#a02738, #ffc0c7);
+    color-scheme: dark;
+    --panel: rgb(34 34 34 / 96%);
+    --header: rgb(51 51 51 / 74%);
+    --field: #191919;
+    --text: #ededed;
+    --muted: #bdbdbd;
+    --line: #555;
+    --focus: #93c5fd;
+    --action: #a8ceff;
+    --action-hover: #c1deff;
+    --action-text: #142235;
+    --highlight: #393939;
+    --error: #ff9da6;
     position: fixed;
     inset: 0;
     margin: auto;
@@ -74,12 +74,11 @@ const styles = `
     border-radius: 15px;
     background: var(--panel);
     color: var(--text);
-    box-shadow: 0 20px 65px #0b172760;
+    box-shadow: 0 20px 65px #0007;
     font: 400 14px/1.5 "Segoe UI", system-ui, sans-serif;
     text-align: left;
 }
-:is(.dark-theme, :root:has(.dark-theme)) .goat-dialog { color-scheme: dark; }
-.goat-dialog::backdrop { background: rgb(14 25 42 / 58%); }
+.goat-dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .goat-dialog--models { width: min(38rem, calc(100% - 24px)); }
 .goat-dialog--upload { width: min(32rem, calc(100% - 24px)); }
 .goat-dialog--danger {

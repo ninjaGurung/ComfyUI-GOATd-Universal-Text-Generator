@@ -158,14 +158,15 @@ class GenerationInfoTests(unittest.TestCase):
                 messages = self.post.call_args.kwargs["json"]["messages"]
                 system = messages[0]["content"]
                 self.assertEqual(messages[-1]["content"], idea)
-                self.assertIn("@image2 image 1/2 corresponds to image 1.", system)
-                self.assertIn("@image2 image 2/2 corresponds to image 2.", system)
-                self.assertIn("@image10 corresponds to image 3.", system)
+                for index, label in enumerate(("@image2 image 1/2", "@image2 image 2/2", "@image10")):
+                    token = f"<ref_image_{index}>" if guide == "FLUX 3 Image Klein" else f"image {index + 1}"
+                    self.assertIn(f"{label} corresponds to {token}.", system)
                 self.assertNotIn("@imageN corresponds to <imageN>", system)
                 self.assertIn("standalone prompt", system)
                 self.assertIn('single "prompt" string', system)
                 self.assertNotIn("T2I by default", system)
-                self.assertEqual(result.result[0], answer)
+                expected = "Use <ref_image_2> as the base." if guide == "FLUX 3 Image Klein" else "Use the third image as the base."
+                self.assertEqual(json.loads(result.result[0]), {"prompt": expected})
 
     def test_flux2_klein_uses_transport_order_and_opt_in_structured_output(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt
@@ -280,15 +281,39 @@ class GenerationInfoTests(unittest.TestCase):
                 output = self.execute(prompt_guide=guide, prompt_idea=idea, images=images)
                 messages = self.post.call_args.kwargs["json"]["messages"]
                 self.assertEqual(messages[-1]["content"], idea)
-                self.assertIn("@image2 corresponds to image 1.", messages[0]["content"])
-                self.assertIn("@image10 corresponds to image 2.", messages[0]["content"])
-                self.assertIn("an edit that asks for zero-based source tags", messages[0]["content"])
+                self.assertIn("@image2 corresponds to <ref_image_0>.", messages[0]["content"])
+                self.assertIn("@image10 corresponds to <ref_image_1>.", messages[0]["content"])
+                self.assertIn("even without boxes", messages[0]["content"])
                 self.assertEqual(output.result[0], answer)
 
-        self.settings["json_output"] = False
-        self.response.json.return_value = {"choices": [{"message": {"content": "Place the vase from <ref_image_0> on the table in <ref_image_1>."}}]}
-        with self.assertRaisesRegex(RuntimeError, "trailing JSON array"):
-            self.execute(prompt_guide=guide, prompt_idea=idea, images=images)
+    def test_flux3_multi_reference_caption_and_numeric_fallback(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        guide = "FLUX 3 Image Klein"
+        images = {name: SimpleNamespace(ndim=4, shape=(1, 5, 7, 3)) for name in ("image10", "image2")}
+        copy = ' Preserve "the first image", “image 2” and the image 1:1 crop.'
+        expected = "Use <ref_image_1> with <ref_image_0>." + copy
+        for structured in (False, True):
+            self.settings.update(json_output=structured, negative_prompt=True)
+            for sources in ("the second image with the first image", "Image 2 with image 1",
+                            "@image10 with @image2", "ref_image_1 with ref_image_0",
+                            "<ref_image_1> with <ref_image_0>"):
+                prompt = f"Use {sources}." + copy
+                negative = "the first image"
+                answer = json.dumps({"prompt": prompt, "negative_prompt": negative}) if structured else prompt + "\nNegative prompt: " + negative
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                result = self.execute(prompt_guide=guide, images=images, negative_before_info=True)
+                text, exclusions, info = result.result
+                self.assertEqual(json.loads(text)["prompt"] if structured else text, expected)
+                self.assertEqual(result.ui["text"], [text])
+                self.assertEqual(exclusions, negative)
+                self.assertEqual(json.loads(info)["output_chars"], len(text))
+        self.assertEqual(guides.finalize_image_prompt(guide, "Use the second image with the first image.", False, {}),
+                         "Use image 2 with image 1.")
+        self.assertEqual(guides.finalize_image_prompt(guide, "Use @image2 image 2/2 with @image10.", False,
+                                                     {"image10": (1, 5, 7), "image2": (2, 5, 7)}),
+                         "Use <ref_image_1> with <ref_image_2>.")
+        with self.assertRaisesRegex(RuntimeError, "unavailable source"):
+            guides.finalize_image_prompt(guide, "Use <ref_image_2>.", False, {"image1": (2, 5, 7)})
 
     def test_ideogram_chooses_one_caption_format_and_keeps_negative_output_separate(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt
@@ -390,6 +415,11 @@ class GenerationInfoTests(unittest.TestCase):
             ({"layout_width": 1920, "layout_height": 1080, "use_layout_aspect_ratio": True}, "16:9"),
             ({"use_layout_aspect_ratio": True}, "1:1"),
             ({"aspect_reference": "@image2"}, "4:3"),
+            ({"aspect_reference": "Image2"}, "4:3"),
+            ({"aspect_reference": "None"}, None),
+            ({"aspect_reference": "21:9"}, "21:9"),
+            ({"aspect_reference": "9:16"}, "9:16"),
+            ({"aspect_reference": "9:16", "use_layout_aspect_ratio": True}, "1:1"),
             ({"aspect_reference": "image2", "use_layout_aspect_ratio": True}, "1:1"),
         ):
             with self.subTest(settings=settings):
@@ -399,6 +429,11 @@ class GenerationInfoTests(unittest.TestCase):
                     self.assertIn(f"Compose for a {expected} width-to-height ratio", system)
                 else:
                     self.assertNotIn("Output framing context", system)
+                if expected in ("21:9", "9:16"):
+                    self.assertNotIn("pixels", system)
+        for value in ("0:4", "4:-3", "1:2:3", "4:3 extra"):
+            with self.assertRaisesRegex(ValueError, "width:height"):
+                self.execute(aspect_reference=value)
         with self.assertRaisesRegex(ValueError, "connected IMAGE socket"):
             self.execute(aspect_reference="image10", images=images)
         with self.assertRaisesRegex(ValueError, "positive width and height"):

@@ -17,7 +17,8 @@ function setup(navigator = {}) {
         focus() { this.focused = true; }
         querySelector(tag) { return this.children.find((child) => child.tagName === tag.toUpperCase()) ?? null; }
     }
-    const document = { createElement: (tag) => new Element(tag) };
+    const document = { createElement: (tag) => new Element(tag), head: { append() {} },
+        addEventListener(name, listener) { this[name] = listener; } };
     let extension;
     const synced = [];
     let scheduled;
@@ -44,6 +45,7 @@ function setup(navigator = {}) {
         setSize(size) { this.size = size; }
         setDirtyCanvas() {}
         getInputLink(index) { return this.inputs[index]?.link; }
+        isInputConnected(index) { return this.getInputLink(index) != null; }
         addInput(name, type, options) { this.inputs.push({ name, type, ...options }); this.onInputAdded(); }
         removeInput(index) { this.inputs.splice(index, 1); }
         onConnectionsChange(type, index, connected, link, input) {
@@ -59,9 +61,10 @@ function setup(navigator = {}) {
             this.onConfigure(info);
         }
     }
+    extension.setup();
     extension.beforeRegisterNodeDef(Node, { name: "GOATUniversalTextGenerator" });
     const node = new Node(); node.onNodeCreated();
-    return { node, synced, LiteGraph, app: context.app, orderInputs: context.orderGeneratorInputs, flushFrame: () => scheduled(), widget: (name) => node.widgets.find((widget) => widget.name === name) };
+    return { node, synced, LiteGraph, document, app: context.app, orderInputs: context.orderGeneratorInputs, flushFrame: () => scheduled(), widget: (name) => node.widgets.find((widget) => widget.name === name) };
 }
 
 const pointer = (clientY, extra = {}) => ({ clientY, pointerId: 1, button: 0, preventDefault() {}, stopPropagation() {}, ...extra });
@@ -195,6 +198,49 @@ test("disconnecting one image keeps later pairs and saved masks on the same inde
         flushFrame();
     }
     assert.deepEqual(node.inputs.map((input) => input.name), ["images.image1", "masks.mask1"]);
+});
+
+test("aspect choices follow only connected images and reset stale selections", () => {
+    const { node, flushFrame } = setup();
+    const aspect = { name: "aspect_reference", options: {}, value: "Image2" };
+    node.widgets.push(aspect);
+    node.inputs = [{ name: "images.image2", link: 3 }, { name: "masks.mask1", link: 4 }, { name: "images.image1" }];
+    node.configure({ size: node.size });
+    flushFrame();
+    assert.equal(aspect.value, "@image2");
+    assert.deepEqual([...aspect.options.values.filter(value => value.startsWith("@"))], ["@image2"]);
+    for (const ratio of ["None", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:21", "21:9"]) {
+        assert.ok(aspect.options.values.includes(ratio));
+    }
+    const index = node.inputs.findIndex(input => input.name === "images.image2");
+    node.inputs[index].link = null;
+    node.onConnectionsChange(1, index, false, null, node.inputs[index]);
+    flushFrame();
+    assert.equal(aspect.value, "None");
+    assert.ok(!aspect.options.values.includes("@image2"));
+    aspect.value = "9:16";
+    node.onConfigure();
+    flushFrame();
+    assert.equal(aspect.value, "9:16");
+});
+
+test("all four areas retain the wheel in both renderers without swallowing zoom shortcuts", () => {
+    const { document, widget, LiteGraph } = setup();
+    for (const mode of [true, false]) {
+        LiteGraph.vueNodesMode = mode;
+        for (const name of ["prompt_idea", "system_prompt", "generated_text", "negative_prompt"]) {
+            const area = widget(name).element.children[1];
+            const target = { dataset: { goatTextarea: area.attributes["data-goat-textarea"] }, scrollHeight: 400, clientHeight: 120 };
+            let stopped = 0;
+            const event = { target, deltaY: 50, stopPropagation: () => stopped++ };
+            document.wheel(event);
+            document.wheel({ ...event, ctrlKey: true });
+            document.wheel({ ...event, metaKey: true });
+            target.scrollHeight = 120;
+            document.wheel(event);
+            assert.equal(stopped, 1);
+        }
+    }
 });
 
 test("classic DOM panels use the node width after switching renderers", () => {
