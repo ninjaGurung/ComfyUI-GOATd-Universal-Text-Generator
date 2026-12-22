@@ -21,7 +21,8 @@ from test_security import security
 SOURCE = ast.parse((Path(__file__).resolve().parents[1] / "llm_node.py").read_text(encoding="utf-8"))
 NAMES = {"PROVIDERS", "REASONING_EFFORTS", "_SUMMARY_PROMPT", "_history_tokens", "_compact_history", "_context_tokens", "_transcript", "_ConversationMemory", "_endpoint", "_resolve_key", "_lm_studio_reasoning", "_payload", "_answer", "_error_detail", "_local_clip_name"}
 namespace = dict(OrderedDict=OrderedDict, sha256=sha256, Lock=Lock, monotonic=monotonic, urlsplit=urlsplit, os=os, json=json, requests=requests, parse_stop_sequences=lambda value: [], is_loopback=security.is_loopback, session_keys=security.SessionKeys())
-namespace.update(gcd=gcd, TAGGED_VIDEO_GUIDES=guides.TAGGED_VIDEO_GUIDES)
+namespace.update(gcd=gcd, TAGGED_VIDEO_GUIDES=guides.TAGGED_VIDEO_GUIDES, VIDEO_GUIDES=guides.VIDEO_GUIDES,
+                 reference_map=guides.reference_map, translate_references=guides.translate_references)
 definitions = [node for node in SOURCE.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in NAMES or isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in NAMES for target in node.targets)]
 exec(compile(ast.Module(body=definitions, type_ignores=[]), "llm_node.py", "exec"), namespace)
 for class_name, method_name in (("UniversalLLM", "generate"), ("GOATUniversalTextGenerator", "execute"), ("GOATUniversalTextGenerator", "fingerprint_inputs")):

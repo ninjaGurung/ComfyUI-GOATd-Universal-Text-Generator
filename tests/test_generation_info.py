@@ -159,14 +159,88 @@ class GenerationInfoTests(unittest.TestCase):
                 system = messages[0]["content"]
                 self.assertEqual(messages[-1]["content"], idea)
                 for index, label in enumerate(("@image2 image 1/2", "@image2 image 2/2", "@image10")):
-                    token = f"<ref_image_{index}>" if guide == "FLUX 3 Image Klein" else f"image {index + 1}"
+                    token = {"FLUX 3 Image Klein": f"<ref_image_{index}>", "Qwen Image 2.1": f"<image{index + 1}>"}.get(guide, f"image {index + 1}")
                     self.assertIn(f"{label} corresponds to {token}.", system)
                 self.assertNotIn("@imageN corresponds to <imageN>", system)
                 self.assertIn("standalone prompt", system)
                 self.assertIn('single "prompt" string', system)
                 self.assertNotIn("T2I by default", system)
-                expected = "Use <ref_image_2> as the base." if guide == "FLUX 3 Image Klein" else "Use the third image as the base."
+                expected = f"Use {token} as the base."
                 self.assertEqual(json.loads(result.result[0]), {"prompt": expected})
+
+    def test_all_builtins_translate_echoed_sockets_in_both_outputs(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        targets = {
+            "FLUX.2 Klein 9B": "image {}", "FLUX 3 Image Klein": "<ref_image_{}>",
+            "Qwen Image 2.1": "<image{}>", "Fibo 2": "<image_{}>", "Krea 2": "image {}",
+            "MOSS Image": "Picture {}", "MiniMax H3 - Image": "<Picture {}>",
+            "Ideogram 4.6": "image {}", "SenseNova U1.6": "image {}", "GPT Image 2.6": "image {}",
+            "Nano Banana Pro": "image {}", "Nano Banana 3": "image {}", "Wan 3.0": "Image {}",
+            "HappyWan": "@Image{}", "Muse Video 2": "@Image{}", "Seedance 2.0": "@Image{}", "Seedance 2.5": "@Image{}",
+            "Seedance 2.6": "@Image {}",
+        }
+        for variant in ("T2V / FL2V", "Ref2V", "Pika", "Singularity"):
+            targets["MiniMax H3 - " + variant] = "<Picture {}>"
+        self.assertEqual(set(targets), set(guides.GUIDE_OPTIONS) - {"None"})
+        images = {name: SimpleNamespace(ndim=4, shape=(1, 8, 8, 3)) for name in ("image10", "image2")}
+        self.settings["negative_prompt"] = True
+        for guide, pattern in targets.items():
+            with self.subTest(guide=guide):
+                start = 0 if guide == "FLUX 3 Image Klein" else 1
+                first, second = pattern.format(start), pattern.format(start + 1)
+                answer = 'Use @image10 with @image2. Print "@image2".' + "\nNegative prompt: artifacts from @image10"
+                self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                output = self.execute(prompt_guide=guide, images=images)
+                self.assertEqual(output.result[0], f'Use {second} with {first}. Print "@image2".')
+                self.assertEqual(output.result[2], f"artifacts from {second}")
+                self.assertIn(f"@image10 corresponds to {second}", self.post.call_args.kwargs["json"]["messages"][0]["content"])
+
+    def test_reference_batches_and_literal_copy_in_json(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        self.settings.update(json_output=True, negative_prompt=True)
+        images = {"image2": SimpleNamespace(ndim=4, shape=(2, 8, 8, 3)),
+                  "image10": SimpleNamespace(ndim=4, shape=(1, 8, 8, 3))}
+        literal = ' Print "@image2", “the first image” and keep the image 1:1 crop. a@image2.org https://x.test/?id=@image2'
+        answer = {"prompt": "Use @image10 with @image2 image 2/2 and image 1." + literal, "negative_prompt": "blur in @image2"}
+        self.response.json.return_value = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+        for idea, pattern in (("Combine them", "<image{}>"), ("For Alibaba Model Studio", "image {}")):
+            result = self.execute(prompt_guide="Qwen Image 2.1", prompt_idea=idea, images=images)
+            one, two, three = (pattern.format(i) for i in (1, 2, 3))
+            self.assertEqual(json.loads(result.result[0])["prompt"], f"Use {three} with {two} and {one}." + literal)
+            self.assertEqual(result.result[2], f"blur in {one} and {two}")
+            self.assertIn(f"@image10 corresponds to {three}.", self.post.call_args.kwargs["json"]["messages"][0]["content"])
+
+        answer = {"@image2": [{"desc": "Use @image10", "text": "@image10", "bbox": [1, 2, 3, 4]}],
+                  "negative_prompt": "blur in @image2 image 1/2"}
+        self.response.json.return_value = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+        result = self.execute(prompt_guide="FLUX.2 Klein 9B", images=images)
+        self.assertEqual(json.loads(result.result[0]), {"@image2": [{"desc": "Use image 3", "text": "@image10", "bbox": [1, 2, 3, 4]}]})
+        self.assertEqual(result.result[2], "blur in image 1")
+
+    def test_video_reference_formats_preserve_existing_native_labels(self):
+        names = ("audio6", "image2", "audio3", "video4", "image10")
+        for guide, expected in (
+            ("Wan 3.0", "Image 2 Video 1 Audio 3 Audio 2"),
+            ("MiniMax H3 - Ref2V", "<Picture 2> <Video 1> <Audio 3> <Audio 2>"),
+            ("Seedance 2.5", "@Image2 @Video1 @Audio3 @Audio2"),
+            ("HappyWan", "@Image2 @Video1 @Audio3 @Audio2"),
+        ):
+            mapping = guides.reference_map(guide, names, audio_counts={"audio3": 2, "audio6": 1})
+            raw = "@image10 @video4 @audio6 @audio3 audio 2/2"
+            text, negative = guides.translate_references(guide, mapping, raw + " " + expected, raw, False)
+            self.assertEqual((text, negative), (expected + " " + expected, expected))
+
+    def test_layout_descriptions_translate_but_user_text_and_boxes_are_literal(self):
+        images = {"image2": SimpleNamespace(ndim=4, shape=(1, 8, 8, 3))}
+        bbox = [90, 100, 200, 700]
+        layout = [{"type": "text", "bbox": bbox, "text": "@image2", "desc": "Headline"}]
+        answer = {"caption": "Use @image2.", "background": "Sky", "elements": [{"desc": "Color from @image2."}]}
+        self.response.json.return_value = {"choices": [{"message": {"content": json.dumps(answer)}}]}
+        result = self.execute(prompt_guide="Ideogram 4.6", layout_elements=layout, images=images)
+        obj = json.loads(result.result[0])
+        self.assertEqual(obj["high_level_description"], "Use image 1.")
+        row = obj["compositional_deconstruction"]["elements"][0]
+        self.assertEqual((row["desc"], row["text"], row["bbox"]), ("Color from image 1.", "@image2", bbox))
 
     def test_flux2_klein_uses_transport_order_and_opt_in_structured_output(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt
@@ -193,7 +267,8 @@ class GenerationInfoTests(unittest.TestCase):
                 self.assertIn("standalone prompt", system)
                 self.assertNotIn("@imageN corresponds to image N", system)
                 self.assertEqual("## Optional structured JSON" in system, use_json)
-                self.assertEqual(result.result[0], answer)
+                expected = answer.replace("the first image", "image 1").replace("the third image", "image 3")
+                self.assertEqual(json.loads(result.result[0]) if use_json else result.result[0], json.loads(expected) if use_json else expected)
 
         self.settings["json_output"] = False
         self.response.json.return_value = {"choices": [{"message": {"content": "A watercolor of a harbor."}}]}
@@ -456,6 +531,52 @@ class GenerationInfoTests(unittest.TestCase):
         self.assertEqual(row["bbox"], bbox)
         self.assertIn("User's text", row["desc"])
         self.assertEqual(result.result[2], "blur")
+
+    def test_seedance_26_uses_target_labels_without_rewriting_spoken_or_subtitled_tags(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        images = {"image2": SimpleNamespace(ndim=4, shape=(2, 8, 8, 3)),
+                  "image10": SimpleNamespace(ndim=4, shape=(1, 8, 8, 3))}
+        audio = {"audio5": {"waveform": SimpleNamespace(shape=(1, 1, 8))}}
+        copy = " At 00:03 she says in English {Find @image10} 〖@image10〗 <click> (strings)."
+        for idea, image, video, voice in (
+            ("Replicate the motion of @video4.", "@Image 3", "@Video 1", "@Audio 1"),
+            ("For fal.ai, edit @video4.", "@Image3", "@Video1", "@Audio1"),
+            ("For Replicate, extend @video4.", "[Image3]", "[Video1]", "[Audio1]"),
+        ):
+            for structured in (False, True):
+                with self.subTest(idea=idea, structured=structured):
+                    self.settings.update(json_output=structured, negative_prompt=True)
+                    raw = "Use @image10, camera from @video4 and voice from @audio5." + copy
+                    answer = json.dumps({"prompt": raw, "negative_prompt": "drift from @image10"}) if structured else raw + "\nNegative prompt: drift from @image10"
+                    self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+                    output = self.execute(prompt_guide="Seedance 2.6", prompt_idea=idea, images=images, videos={"video4": object()}, audios=audio)
+                    system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+                    self.assertIn(f"@image10 corresponds to {image}.", system)
+                    self.assertIn(f"@video4 corresponds to {video}.", system)
+                    self.assertIn(f"@audio5 corresponds to {voice}.", system)
+                    text = json.loads(output.result[0])["prompt"] if structured else output.result[0]
+                    self.assertEqual(text, f"Use {image}, camera from {video} and voice from {voice}." + copy)
+                    self.assertEqual(output.result[2], f"drift from {image}")
+                    mapping = guides.reference_map("Seedance 2.6", ("image2", "image10", "video4", "audio5"),
+                                                   image_shapes={"image2": (2, 8, 8)}, prompt_idea=idea)
+                    aliases = "@Image3 @Video 1 [Audio1]"
+                    self.assertEqual(guides.translate_references("Seedance 2.6", mapping, aliases, "", False)[0],
+                                     f"{image} {video} {voice}")
+
+    def test_seedance_26_without_media_and_output_contract(self):
+        namespace["combine_system_prompt"] = guides.combine_system_prompt
+        guide = "Seedance 2.6"
+        self.assertEqual(guides.get_guide_options().count(guide), 1)
+        self.assertTrue(guides.GUIDE_SOURCES[guide])
+        self.execute(prompt_guide=guide)
+        system = self.post.call_args.kwargs["json"]["messages"][0]["content"]
+        self.assertIn("No media are connected", system)
+        self.assertNotIn("@Image", system)
+        for structured, answer in ((True, '{"shots":[]}'), (False, '{"prompt":"Cut to black."}')):
+            self.settings["json_output"] = structured
+            self.response.json.return_value = {"choices": [{"message": {"content": answer}}]}
+            with self.assertRaisesRegex(RuntimeError, "Seedance 2.6"):
+                self.execute(prompt_guide=guide)
 
     def test_video_guides_map_each_modality_and_honor_output_toggles(self):
         namespace["combine_system_prompt"] = guides.combine_system_prompt

@@ -278,12 +278,17 @@ test("leaving an old folder cannot retract a newly opened folder and focused sub
 });
 
 test("menu preserves bundled groups and offers custom folder rename without serializing actions", async () => {
-    const s = setup({ builtins: ["None", "MiniMax H3 - Image", "MiniMax H3 - Pika", "Seedance 2.5"] });
+    const s = setup({ builtins: ["None", "MiniMax H3 - Image", "MiniMax H3 - Pika", "Seedance 2.0", "Seedance 2.5", "Seedance 2.6"] });
     const menu = await s.open();
     assert.equal(menu[0].content, "📁 MiniMax H3");
     assert.deepEqual(Array.from(menu[0].submenu.options, (item) => item.content), ["Image", "Pika"]);
     menu[0].submenu.options[0].callback();
     assert.equal(s.widget.value, "MiniMax H3 - Image");
+    assert.equal(menu[1].content, "📁 Seedance");
+    assert.deepEqual(Array.from(menu[1].submenu.options, (item) => item.content), ["2.0", "2.5", "2.6"]);
+    assert.equal(menu.some((item) => item?.content === "Seedance 2.6"), false);
+    menu[1].submenu.options[2].callback();
+    assert.equal(s.widget.value, "Seedance 2.6");
     assert.equal(menu[0].submenu.options.some((item) => item?.content === "Rename folder…"), false);
     assert.equal(menu[2].content, "📁 My guides");
     assert.equal(menu[2].submenu.options.some((item) => item?.content === "Rename folder…"), false);

@@ -17,7 +17,10 @@ _FLUX2_KLEIN = "FLUX.2 Klein 9B"
 _FLUX3 = "FLUX 3 Image Klein"
 _NANO_BANANA_3 = "Nano Banana 3"
 _GPT_IMAGE_26 = "GPT Image 2.6"
-TAGGED_VIDEO_GUIDES = ("HappyWan", "Muse Video 2")
+_SEEDANCE_26 = "Seedance 2.6"
+TAGGED_VIDEO_GUIDES = ("HappyWan", "Muse Video 2", _SEEDANCE_26)
+VIDEO_GUIDES = (*TAGGED_VIDEO_GUIDES, "Seedance 2.0", "Seedance 2.5", "Wan 3.0",
+                "MiniMax H3 - T2V / FL2V", "MiniMax H3 - Ref2V", "MiniMax H3 - Singularity", "MiniMax H3 - Pika")
 NATIVE_LAYOUT_GUIDES = (_MOSS, _FLUX3, _IDEOGRAM)
 _STILL_IMAGE_GUIDES = (_SENSENOVA, _QWEN_IMAGE, _FLUX2_KLEIN, _FLUX3, _NANO_BANANA_3, _GPT_IMAGE_26)
 
@@ -31,6 +34,7 @@ _GUIDE_FILES = {
     "Wan 3.0": ("Wan3.0_PromptGuide.md",),
     "Seedance 2.0": ("Seedance2.0_PromptGuide.md",),
     "Seedance 2.5": ("Seedance2.5_PromptGuide.md",),
+    _SEEDANCE_26: ("Seedance2.6_PromptGuide.md",),
     _FLUX2_KLEIN: ("Flux.2Klein9B_PromptGuide .md",),
     _FLUX3: ("Flux3ImageKlein_PromptGuide.md",),
     _SENSENOVA: ("SenseNovaU1.6_PromptGuide.md",),
@@ -49,6 +53,12 @@ _MINIMAX_H3_T2I_RATIOS = ("1:1", "5:4", "4:3", "3:2", "16:9", "21:9", "4:5", "3:
 # Primary sources for the bundled guides. These are paraphrased writing aids,
 # not generation settings or claims that connected LLMs implement image/video models.
 GUIDE_SOURCES = {
+    _SEEDANCE_26: (
+        "https://console.byteplus.com/ark/region%3Aap-southeast-1/docs/seedance-2-5-and-2-6",
+        "https://dreamina.capcut.com/seedance/seedance-2-6",
+        "https://fal.ai/models/bytedance/seedance-2.6/reference-to-video/api",
+        "https://replicate.com/bytedance/seedance-2.6/readme",
+    ),
     "HappyWan": ("https://help.aliyun.com/en/model-studio/happywan-video-generation-prompt-guide",),
     "Muse Video 2": ("https://dev.meta.ai/models/muse-video", "https://runway.com/articles/how-to-use-meta-muse-2"),
     _MINIMAX_IMAGE: ("https://github.com/MiniMax-AI/MiniMax-H3-Image", "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_minimax_h3_image_edit.json"),
@@ -399,7 +409,115 @@ def validate_guide_plain_text(guide_name, text):
         raise RuntimeError(f"{guide_name} returned JSON while JSON output was disabled. Regenerate for plain text or enable JSON output.")
 
 
-def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_output=False, *, image_shapes=None, audio_counts=None):
+def reference_map(guide_name, reference_names, image_shapes=None, audio_counts=None, prompt_idea=""):
+    if guide_name not in _GUIDE_FILES and guide_name not in _GUIDES:
+        return {}
+    formats = {
+        _FLUX3: "<ref_image_{}>", _QWEN_IMAGE: "<image{}>", "Fibo 2": "<image_{}>",
+        _MOSS: "Picture {}",
+    }
+    if guide_name == _QWEN_IMAGE and re.search(r"\bAlibaba(?: Cloud)? Model Studio\b", prompt_idea, re.I):
+        formats[_QWEN_IMAGE] = "image {}"
+
+    video_format = "@Media{}"
+    if guide_name == _SEEDANCE_26:
+        video_format = "@Media {}"
+        # "Replicate the movement" is an action, not a platform selection.
+        target = re.search(r"(?:\b(?:for|via|on|using|targeting)\s+|\btarget\s*:\s*)(fal\.ai|replicate)\b", prompt_idea, re.I)
+        if target:
+            video_format = "[Media{}]" if target[1].lower() == "replicate" else "@Media{}"
+
+    result = {}
+    for kind in (("image", "video", "audio") if guide_name in VIDEO_GUIDES else ("image",)):
+        if guide_name.startswith("MiniMax H3"):
+            pattern = "<" + ("Picture" if kind == "image" else kind.title()) + " {}>"
+        elif guide_name == "Wan 3.0":
+            pattern = kind.title() + " {}"
+        elif guide_name in VIDEO_GUIDES:
+            pattern = video_format.replace("Media", kind.title())
+        else:
+            pattern = formats.get(guide_name, "image {}")
+        number = 0 if guide_name == _FLUX3 else 1
+        names = sorted((name for name in reference_names if name.startswith(kind)), key=lambda name: int(name[len(kind):]))
+        for name in names:
+            count = (image_shapes or {}).get(name, (1,))[0] if kind == "image" else (audio_counts or {}).get(name, 1)
+            for index in range(count):
+                label = f"@{name}" if count == 1 else f"@{name} {kind} {index + 1}/{count}"
+                result[label] = pattern.format(number)
+                number += 1
+    if guide_name == "Fibo 2" and len(result) == 1:
+        return dict.fromkeys(result, "the source image")
+    return result
+
+
+_MEDIA_SOCKET = r'(?<![\w@/])@(?:image|video|audio)\d+(?: (?:image|audio) \d+/\d+)?(?!\w)'
+_MEDIA_SOURCE = re.compile(
+    _QUOTED_COPY + r'|https?://\S+|(?P<socket>' + _MEDIA_SOCKET + r')'
+    r'|(?<![\w<@])(?:the\s+)?(?:(?P<ordinal>' + "|".join(_ORDINALS) + r')\s+(?:reference\s+)?image'
+    r'|(?:image|picture)\s+(?P<number>\d{1,6})(?!\s*[:.×/x]\s*\d))\b', re.I
+)
+_SEEDANCE_SOURCE = re.compile(
+    _QUOTED_COPY + r'|https?://\S+|\{[^{}]*\}|〖[^〖〗]*〗'
+    r'|(?P<socket>' + _MEDIA_SOCKET + r'|@(?:Image|Video|Audio) \d+\b|\[(?:Image|Video|Audio)\d+\])', re.I
+)
+
+
+def translate_references(guide_name, mapping, text, negative, json_output):
+    if not mapping:
+        return text, negative
+    sockets = dict(mapping)
+    batches = {}
+    for label, target in mapping.items():
+        if " " in label:
+            batches.setdefault(label.split()[0], []).append(target)
+    for name, members in batches.items():
+        sockets[name] = ", ".join(members[:-1]) + " and " + members[-1]
+    images = [value for label, value in mapping.items() if label.startswith("@image")]
+    native_tags = set(mapping.values())
+    source = _SEEDANCE_SOURCE if guide_name == _SEEDANCE_26 else _MEDIA_SOURCE
+    if guide_name == _SEEDANCE_26:
+        aliases = {tag.strip("@[]").replace(" ", ""): tag for tag in native_tags}
+
+    def replace(match):
+        if match["socket"]:
+            # @Image2 can already be a model label, distinct from socket @image2.
+            if match[0] in native_tags:
+                return match[0]
+            if guide_name == _SEEDANCE_26:
+                compact = match[0].strip("@[]").replace(" ", "")
+                if compact in aliases:
+                    return aliases[compact]
+            return sockets.get(match[0].lower(), match[0])
+        if not match.lastgroup or guide_name in VIDEO_GUIDES or guide_name == _FLUX3:
+            return match[0]
+        index = _ORDINALS.index(match["ordinal"].lower()) if match["ordinal"] else int(match["number"]) - 1
+        if 0 <= index < len(images):
+            if match["number"] and images[index] == f"image {index + 1}":
+                return match[0]
+            return images[index]
+        return match[0]
+
+    def rewrite(value):
+        if isinstance(value, str):
+            return source.sub(replace, value)
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        if isinstance(value, dict):
+            return {key: item if key in ("text", "visible_text", "dialogue", "lyrics") else rewrite(item)
+                    for key, item in value.items()}
+        return value
+
+    if json_output:
+        original = json.loads(text, object_pairs_hook=_unique_fields)
+        updated = rewrite(original)
+        if updated != original:
+            text = json.dumps(updated, ensure_ascii=False)
+    else:
+        text = rewrite(text)
+    return text, source.sub(lambda m: replace(m) if m["socket"] else m[0], negative)
+
+
+def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_output=False, *, image_shapes=None, audio_counts=None, mapping=None):
     if guide_name == "None":
         return system_prompt
     guide_label = guide_name
@@ -411,24 +529,14 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
         if guide_name in (_IDEOGRAM, _MINIMAX_IMAGE):
             if not json_output:
                 guide = guide.split("\n## JSON output\n", 1)[0]
-        elif guide_name.startswith("MiniMax "):
-            guide += "\n\nReference tag mapping: @imageN corresponds to <Picture N>, @videoN to <Video N>, and @audioN to <Audio N>."
         elif guide_name == _FLUX2_KLEIN:
             if not json_output:
                 guide = guide.split("\n## Optional structured JSON\n", 1)[0]
-        elif guide_name == "Krea 2":
-            guide += "\n\nReference tag mapping: @imageN corresponds to @reference_N for subject or structure references. Bind @style_reference to the specific supplied image used for style, keeping its original numbered socket association explicit."
         elif guide_name == "Fibo 2":
             if not json_output:
                 guide = guide.split("\n## VGL JSON output\n", 1)[0]
-            image_names = [name for name in reference_names if name.startswith("image")]
-            guide += "\n\nFibo reference order follows the images supplied to the downstream Fibo node. Keep that order identical to the references here. "
-            if len(image_names) > 1:
-                guide += "Multi-reference tag mapping: " + ", ".join(f"@{name} corresponds to <image_{index}>" for index, name in enumerate(image_names, 1)) + ". Use these slot tokens in the edit instruction" + (" field edit_instruction." if json_output else ".")
         elif guide_name == "MOSS Image":
-            guide += "\n\nConnected images are visual evidence for the text-writing LLM. For edits, @imageN corresponds to Picture N; preserve each supplied source/reference role. The downstream MOSS edit workflow must receive the same images separately and use the image edit LoRA."
-        elif guide_name not in (*_STILL_IMAGE_GUIDES, *TAGGED_VIDEO_GUIDES):
-            guide += "\n\nReference tag mapping: @imageN corresponds to @ImageN, @videoN to @VideoN, and @audioN to @AudioN."
+            guide += "\n\nThe downstream MOSS edit workflow must receive the same images separately and use the image edit LoRA."
         if guide_name not in (_IDEOGRAM, _MINIMAX_IMAGE, *_STILL_IMAGE_GUIDES, *TAGGED_VIDEO_GUIDES):
             guide += " Preserve the numbered association and the user's stated reference purpose; do not infer first/last-frame roles from the number of images. Only use references supplied by the user; examples in this guide are examples, not attached assets."
     elif guide_name in _GUIDES:
@@ -447,23 +555,19 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
     if not reference_names and guide_name in ("MiniMax H3 - T2V / FL2V", "MiniMax H3 - Ref2V"):
         references += " Use text-only T2VA: begin with integrated_multimodal_description, then overall_soundscape and non_diegetic_music. Omit the image-alignment instruction."
     mode = ""
-    if guide_name in (_IDEOGRAM, _MINIMAX_IMAGE, *_STILL_IMAGE_GUIDES):
-        image_names = sorted((name for name in reference_names if name.startswith("image")), key=lambda name: int(name[5:]))
-        pictures = []
-        for name in image_names:
-            count, height, width = (image_shapes or {}).get(name, (1, 0, 0))
-            if guide_name == _MINIMAX_IMAGE:
-                divisor = gcd(width, height)
-                ratio = f"{width // divisor}:{height // divisor}" if divisor and width and height else "unavailable"
-            for index in range(count):
-                label = f"@{name}" if count == 1 else f"@{name} image {index + 1}/{count}"
-                number = len(pictures) + 1
-                if guide_name == _MINIMAX_IMAGE:
-                    pictures.append(f"{label} corresponds to <Picture {number}>, aspect ratio {ratio}.")
-                elif guide_name == _FLUX3:
-                    pictures.append(f"{label} corresponds to <ref_image_{number - 1}>.")
-                else:
-                    pictures.append(f"{label} corresponds to image {number}.")
+    if mapping is None:
+        mapping = reference_map(guide_name, reference_names, image_shapes, audio_counts)
+    pictures = []
+    for label, target in mapping.items():
+        line = f"{label} corresponds to {target}"
+        if guide_name == _MINIMAX_IMAGE:
+            _, height, width = (image_shapes or {}).get(label[1:].split()[0], (1, 0, 0))
+            divisor = gcd(width, height)
+            ratio = f"{width // divisor}:{height // divisor}" if divisor and width and height else "unavailable"
+            line += f", aspect ratio {ratio}"
+        pictures.append(line + ".")
+    if mapping:
+        references += "\n" + "\n".join(pictures)
     if guide_name in _STILL_IMAGE_GUIDES:
         references = "\n".join(pictures) or "No still images are connected."
         references += " Ignore video and audio. Examples are not supplied images."
@@ -549,17 +653,7 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
         else:
             mode = "T2I. No images are connected. Follow the guide's text-to-image rules. Do not invent image references or editing sources."
     elif guide_name in TAGGED_VIDEO_GUIDES:
-        mapped = []
-        for kind in ("image", "video", "audio"):
-            number = 0
-            names = sorted((name for name in reference_names if name.startswith(kind)), key=lambda name: int(name[len(kind):]))
-            for name in names:
-                count = (image_shapes or {}).get(name, (1, 0, 0))[0] if kind == "image" else (audio_counts or {}).get(name, 1)
-                for index in range(count):
-                    number += 1
-                    label = f"@{name}" if count == 1 else f"@{name} {kind} {index + 1}/{count}"
-                    mapped.append(f"{label} corresponds to @{kind.title()}{number}.")
-        references = "\n".join(mapped) or (
+        references = "\n".join(pictures) or (
             "No media are connected. For an explicitly requested downstream edit or extension, use the supplied description and omit reference tags."
         )
         mode = "Choose the video task from the Prompt Idea. Use only mapped roles the user intends. "
@@ -577,6 +671,8 @@ def combine_system_prompt(system_prompt, guide_name, reference_names=(), json_ou
             )
         else:
             mode = "T2V. No media are connected. Follow the guide's text-to-video rules. Do not invent media references or first/last-frame anchors."
+    if mapping:
+        references += "\nWhen citing a source, use its exact mapped output label in positive and negative prompts. Never copy input socket names. Keep quoted lettering verbatim."
     if mode:
         mode = (
             f"\nGeneration mode for this request: {mode} "

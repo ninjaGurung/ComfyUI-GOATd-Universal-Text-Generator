@@ -154,6 +154,7 @@ Guides help write prompts for a target image/video model; they do not load it or
 | --- | --- |
 | **MiniMax H3** | T2V / FL2V, Ref2V, Singularity, and Pika video guides plus one **Image** guide for generation and editing. |
 | **Seedance 2.0 / 2.5**, **Wan 3.0** | Scene, action, camera, reference, and sound instructions. |
+| **[Seedance → 2.6](prompt_guides/Seedance2.6_PromptGuide.md)** | Text, frame animation, multimodal references, clip edits and extensions in either direction. Includes shot timing, performance and synchronized sound. |
 | **HappyWan**, **Muse Video 2** | Text-to-video, frame guidance, multimodal references, editing and continuation. |
 | **Ideogram 4.6** | One guide for standalone generation, editing and reference-guided composition. It chooses the caption form from the Prompt Idea. |
 | **Fibo 2** | Dev generation/editing and Edit Turbo editing. Plain language by default; VGL JSON when json_output is enabled. |
@@ -169,16 +170,30 @@ Guides help write prompts for a target image/video model; they do not load it or
 
 Keep still images in the same order in GOAT'd and the downstream workflow. Name their roles in **Prompt Idea**. For example, `Put the bag from @image2 on the chair in @image1. Keep the room and camera angle.` In video prompts, name first and last frames explicitly when needed. For MOSS editing, also supply the source images to the downstream workflow with the edit LoRA.
 
-| Image guide | JSON output off | JSON output on |
+Built-in guides translate connected socket tags in positive and negative prompts, including JSON descriptions. Numbering follows numeric socket order within each media type. Each batch member counts separately. Masks and sampled video frames do not add image numbers. For example, with only `@image2` and `@image10` connected as single images, `@image10` is the second reference even if mentioned first. Quote literal lettering to keep it unchanged. **None** and custom guides keep their own wording.
+
+| Guide | Example labels in the finished prompt |
+| --- | --- |
+| FLUX.2 Klein, Ideogram, SenseNova, GPT Image, Nano Banana, Krea | `image 1`, `image 2` in natural language |
+| FLUX 3 Image Klein | `<ref_image_0>`, `<ref_image_1>` |
+| [Qwen Image 2.1](https://github.com/QwenLM/Qwen-Image-2.1/blob/main/prompt_rewrite/README.md) | `<image1>`, `<image2>` by default. Name Alibaba Model Studio in Prompt Idea for numbered prose. |
+| [Fibo 2](https://huggingface.co/briaai/Fibo-2.0-edit-turbo) | `<image_1>`, `<image_2>` for multiple sources |
+| MOSS Image | `Picture 1`, `Picture 2` in natural language |
+| [MiniMax H3 Image](https://github.com/MiniMax-AI/MiniMax-H3-Image/blob/main/skills/h3-image-prompt-writing/references/edit-en.txt) and [H3 video](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/.agents/skills/h3-prompt-writing/references/ref-en.txt) | `<Picture 1>`, plus `<Video 1>` and `<Audio 1>` for video guides |
+| [Wan 3.0](https://www.alibabacloud.com/help/en/model-studio/wan3-video-generation-api-reference/) | `Image 1`, `Video 1`, `Audio 1` |
+| Seedance 2.0 / 2.5, [HappyWan](https://www.alibabacloud.com/help/en/model-studio/happywan-video-generation-prompt-guide), [Muse Video 2](https://dev.meta.ai/docs/skills/muse-video-2-guide) | `@Image1`, `@Video1`, `@Audio1` |
+| [Seedance 2.6](https://console.byteplus.com/ark/region%3Aap-southeast-1/docs/seedance-2-5-and-2-6) | BytePlus by default (`@Image 1`, `@Video 1`, `@Audio 1`). Begin Prompt Idea with `For fal.ai,` for [compact labels](https://fal.ai/models/bytedance/seedance-2.6/reference-to-video/api) such as `@Image1` or `For Replicate,` for [bracketed labels](https://replicate.com/bytedance/seedance-2.6/readme) such as `[Image1]`. |
+
+| Guide | JSON output off | JSON output on |
 | --- | --- | --- |
-| **FLUX.2 Klein 9B** | Scene caption or edit in prose with ordinal references. | A `prompt` string by default. Explicit structured requests may use descriptive fields. |
+| **FLUX.2 Klein 9B** | Scene caption or edit in prose with numbered references. | A `prompt` string by default. Explicit structured requests may use descriptive fields. |
 | **FLUX 3 Image Klein** | Prose by default. A requested box layout includes the native array after the caption. | A `prompt` string containing the complete caption and any native box array. |
 | **Qwen Image 2.1** | Prose with local `<image1>` tags or numbered references when the Prompt Idea specifies Alibaba Model Studio. | A `prompt` string. |
 | **Ideogram 4.6** | Prose generation caption or edit instruction. | A native generation caption with `compositional_deconstruction` or an edit object with `instruction_caption`. |
 | **MiniMax H3 → Image** | One caption for standalone generation or reference-guided editing. | `expanded_caption` with `aspect_ratio` for generation or `target_aspect_ratio` for edits. |
 | **SenseNova U1.6** | One line of prose. | A `prompt` string. |
 | **Nano Banana 3**, **GPT Image 2.6** | A finished image or edit prompt. | A `prompt` string. |
-| **HappyWan**, **Muse Video 2** | A finished video instruction with mapped references when used. | A `prompt` string. |
+| **HappyWan**, **Muse Video 2**, **Seedance 2.6** | A finished video instruction with mapped references when used. | A `prompt` string. |
 
 **Negative Prompt** adds a separate field below **Output** in either mode. GOAT'd splits it from the main text before returning the caption or native JSON. Use it with downstream workflows that accept a negative input. Put essential exclusions in the main prompt for endpoints that only consume a positive prompt, including Alibaba Qwen Image 2.1 and Ideogram 4.6.
 
@@ -190,6 +205,7 @@ Keep still images in the same order in GOAT'd and the downstream workflow. Name 
 - **Nano Banana 3** describes alpha assets, isolated objects and aligned layers. Select the corresponding output mode in the downstream Gemini workflow. [Gemini image guide](https://ai.google.dev/gemini-api/docs/image-generation)
 - **GPT Image 2.6** replaces the 2.5 guide in saved ComfyUI workflows. Select supported SVG, GIF or transparent output settings downstream when needed. [OpenAI image prompting](https://developers.openai.com/api/docs/guides/image-prompting?model=gpt-image-2.6)
 - **HappyWan** and **Muse Video 2** map image, video and audio references separately in upload order. Give each reference its role in Prompt Idea and pass the same media in order to the downstream workflow. [HappyWan prompting](https://help.aliyun.com/en/model-studio/happywan-video-generation-prompt-guide) · [Muse Video 2 model guide](https://dev.meta.ai/models/muse-video)
+- **Seedance 2.6** uses your wording to distinguish creating a new clip, changing a source and continuing it. Try `Extend after @video1 in one take. Keep the camera moving left. At 00:03 the rider from @image2 stops, looks back and whispers “Wait.” No music.` For a new clip with borrowed motion, say which movement to use. Assign first and last frames explicitly and match those roles in the downstream workflow. [Dreamina overview](https://dreamina.capcut.com/seedance/seedance-2-6) · [Runway shot planning](https://runway.com/articles/how-to-use-seedance-2-6)
 
 Choose **+ Add a prompt guide** in the guide dropdown to import Markdown, UTF-8/UTF-16 text, DOCX, or a PDF with selectable text. Name the guide and choose no folder, an existing custom folder, or **+ New folder…**. Pencil and trash buttons beside custom guides and folders let you rename or delete them; bundled entries have no edit controls. Deletion asks for confirmation. Deleting a folder keeps its guides in the main list; deleting a guide resets open nodes using it to **None**. Imports are saved as text with a catalog in `prompt_guides/custom/` and appear immediately, including after restarting. Renames preserve saved workflow selections. Copy this directory when moving custom guides to another installation.
 

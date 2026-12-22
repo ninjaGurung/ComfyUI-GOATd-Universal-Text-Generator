@@ -1357,7 +1357,7 @@ class UniversalLLMTests(unittest.TestCase):
 
     def test_fibo_guide_uses_the_settings_output_format(self):
         for enabled in (False, True):
-            for images in (None, {"image2": object(), "image10": object()}):
+            for images in (None, {"image2": torch.zeros(1, 4, 4, 3), "image10": torch.zeros(1, 4, 4, 3)}):
                 with self.subTest(json_output=enabled, images=bool(images)):
                     settings = Settings.execute(provider="ComfyUI Local", json_output=enabled)[0]
                     answer = '{"short_description":"A cabin"}' if enabled else "A cabin"

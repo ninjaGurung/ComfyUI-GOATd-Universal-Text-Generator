@@ -20,7 +20,8 @@ from .media import add_media, referenced_masks
 from .local import generate_local
 from .prompt_guides import (
     NATIVE_LAYOUT_GUIDES, TAGGED_VIDEO_GUIDES, combine_system_prompt, finalize_image_prompt, format_layout_prompt, get_guide_options,
-    layout_instructions, normalize_layout_elements, split_negative_prompt, validate_guide_json, validate_guide_plain_text,
+    layout_instructions, normalize_layout_elements, reference_map, split_negative_prompt, translate_references,
+    validate_guide_json, validate_guide_plain_text, VIDEO_GUIDES,
 )
 from .stop_sequences import parse_stop_sequences
 from .security import is_loopback, session_keys
@@ -725,14 +726,11 @@ class GOATUniversalTextGenerator(io.ComfyNode):
         model_unloads = {} if settings.pop("unload_model", True) and provider in ("LM Studio", "Ollama") else None
         reference_names = tuple(name for group in (images, videos, audios) for name, value in (group or {}).items() if value is not None)
         guide_inputs = {}
-        if prompt_guide in (
-            *TAGGED_VIDEO_GUIDES,
-            "MiniMax H3 - Image", "Ideogram 4.6", "SenseNova U1.6", "Qwen Image 2.1",
-            "FLUX.2 Klein 9B", "FLUX 3 Image Klein", "Nano Banana 3", "GPT Image 2.6",
-        ):
+        if prompt_guide != "None" and not prompt_guide.startswith("Custom:"):
             guide_inputs["image_shapes"] = {name: image.shape[:3] for name, image in (images or {}).items() if image is not None and image.ndim == 4}
-        if prompt_guide in TAGGED_VIDEO_GUIDES:
-            guide_inputs["audio_counts"] = {name: audio["waveform"].shape[0] for name, audio in (audios or {}).items() if audio is not None}
+            if prompt_guide in VIDEO_GUIDES:
+                guide_inputs["audio_counts"] = {name: audio["waveform"].shape[0] for name, audio in (audios or {}).items() if audio is not None}
+            guide_inputs["mapping"] = reference_map(prompt_guide, reference_names, prompt_idea=prompt_idea, **guide_inputs)
         layout = normalize_layout_elements(layout_elements) if layout_elements is not None else []
         native_layout = bool(layout) and prompt_guide in NATIVE_LAYOUT_GUIDES
         if native_layout and prompt_guide == "MOSS Image" and any(type(side) is not int or side < 1 for side in (layout_width, layout_height)):
@@ -828,6 +826,8 @@ class GOATUniversalTextGenerator(io.ComfyNode):
             negative = ""
             if generate_negative:
                 text, negative = split_negative_prompt(text, provider_json)
+            if guide_inputs:
+                text, negative = translate_references(prompt_guide, guide_inputs["mapping"], text, negative, provider_json)
             if native_layout:
                 text = format_layout_prompt(prompt_guide, text, layout, json_output, layout_width, layout_height)
             elif json_output:
