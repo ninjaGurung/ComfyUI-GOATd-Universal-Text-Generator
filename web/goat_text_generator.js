@@ -17,14 +17,34 @@ const copyResetTimer = Symbol("goatCopyResetTimer");
 const areaTitles = { prompt_idea: "Prompt Idea", system_prompt: "System Prompt", generated_text: "Output", negative_prompt: "Negative Prompt" };
 const aspectRatios = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "5:7", "7:5", "9:16", "16:9", "9:21", "21:9", "1:2", "2:1", "1:3", "3:1"];
 
+function setupAspectReference(node, widget) {
+    // ComfyUI refreshes combo presets independently of the node's connections.
+    let ratios = aspectRatios;
+    widget.options = {
+        ...widget.options,
+        get values() {
+            const images = [];
+            for (const [index, input] of node.inputs.entries()) {
+                const match = /^(?:images\.)?image(\d+)$/.exec(input.name);
+                if (match && node.isInputConnected(index)) images.push(Number(match[1]));
+            }
+            images.sort((a, b) => a - b);
+            return ["None", ...images.map(number => "@image" + number), ...ratios];
+        },
+        set values(presets) {
+            if (!Array.isArray(presets)) return;
+            const refreshed = presets.filter(value => /^\d+:\d+$/.test(value));
+            if (refreshed.length) ratios = refreshed;
+        },
+    };
+    widget.serializeValue = () => widget.value === "None" ? "" : widget.value;
+}
+
 function syncAspectReference(node) {
     const widget = node.widgets?.find((item) => item.name === "aspect_reference");
-    if (!widget || app.configuringGraph) return;
-    const connected = node.inputs.flatMap((input, index) => {
-        const match = /^images\.(image\d+)$/.exec(input.name);
-        return match && node.isInputConnected(index) ? [`@${match[1]}`] : [];
-    });
-    widget.options.values = ["None", ...connected, ...aspectRatios];
+    if (!widget) return;
+    // A restored widget may have a plain copy of its original options.
+    if (!Object.getOwnPropertyDescriptor(widget.options, "values")?.get) setupAspectReference(node, widget);
     const saved = String(widget.value ?? "").trim();
     const value = /^@?image\d+$/i.test(saved) ? "@" + saved.toLowerCase().replace(/^@/, "") : saved;
     widget.value = widget.options.values.includes(value) ? value : "None";
@@ -112,6 +132,12 @@ function orderGeneratorInputs(node) {
 function scheduleInputOrder(node) {
     if (node[inputOrderPending] != null) return;
     node[inputOrderPending] = requestAnimationFrame(() => {
+        // Saved slots can precede their links by several frames during workflow loading.
+        if (app.configuringGraph) {
+            node[inputOrderPending] = null;
+            scheduleInputOrder(node);
+            return;
+        }
         try {
             // Classic can create sockets for hidden widgets at the top of the node.
             for (let index = node.inputs.length - 1; index >= 0; index--) {
@@ -373,7 +399,7 @@ app.registerExtension({
                 const aspect = this.inputs.find((input) => input.name === "aspect_reference");
                 if (aspect) aspect.type = "STRING";
                 const reference = this.widgets.find((widget) => widget.name === "aspect_reference");
-                if (reference) reference.serializeValue = () => reference.value === "None" ? "" : reference.value;
+                if (reference) setupAspectReference(this, reference);
                 const connectionsChanged = this.onConnectionsChange;
                 // Saved media slots also receive notifications during graph link realignment.
                 this.onConnectionsChange = function (type, slot, connected) {

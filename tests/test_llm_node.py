@@ -623,6 +623,12 @@ class UniversalLLMTests(unittest.TestCase):
         self.assertTrue(schema.is_output_node)
         self.assertEqual([field.id for field in schema.inputs], ["prompt_idea", "system_prompt", "prompt_guide", "images", "masks", "videos", "audios", "clip", "settings", "context_session", "context_reset", "layout_elements", "layout_width", "layout_height", "use_layout_aspect_ratio", "aspect_reference", "negative_before_info"])
         self.assertEqual(next(field for field in schema.inputs if field.id == "prompt_guide").default, "None")
+        framing = {"layout_width": 1024, "layout_height": 1024, "use_layout_aspect_ratio": False, "aspect_reference": ""}
+        for field in schema.inputs:
+            if field.id in framing:
+                self.assertFalse(field.advanced, field.id)
+                self.assertTrue(field.optional, field.id)
+                self.assertEqual(field.default, framing[field.id])
         values = Settings.execute(provider="ComfyUI Local")[0]
         self.assertNotIn("prompt_idea", values)
         self.assertNotIn("clip", values)

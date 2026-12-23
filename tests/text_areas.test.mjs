@@ -34,6 +34,7 @@ function setup(navigator = {}) {
     class Node {
         constructor() {
             this.widgets = [this.textWidget("prompt_idea"), this.textWidget("system_prompt"), { name: "prompt_guide", value: "None" }];
+            this.widgets.push({ name: "aspect_reference", type: "combo", options: { values: ["None", "1:1"] }, value: "None" });
             this.inputs = []; this.size = [560, 900]; this.properties = {}; this.notified = [];
         }
         textWidget(name) {
@@ -238,9 +239,9 @@ test("disconnecting one image keeps later pairs and saved masks on the same inde
 });
 
 test("aspect choices follow only connected images and reset stale selections", () => {
-    const { node, flushFrame } = setup();
-    const aspect = { name: "aspect_reference", options: {}, value: "Image2" };
-    node.widgets.push(aspect);
+    const { node, widget, flushFrame } = setup();
+    const aspect = widget("aspect_reference");
+    aspect.value = "Image2";
     node.inputs = [{ name: "images.image2", link: 3 }, { name: "masks.mask1", link: 4 }, { name: "images.image1" }];
     node.configure({ size: node.size });
     flushFrame();
@@ -259,6 +260,64 @@ test("aspect choices follow only connected images and reset stale selections", (
     node.onConfigure();
     flushFrame();
     assert.equal(aspect.value, "9:16");
+});
+
+test("aspect choices survive delayed graph restoration and preset refresh in both renderers", () => {
+    for (const mode of [false, true]) {
+        const { node, widget, app, LiteGraph, flushFrame } = setup();
+        LiteGraph.vueNodesMode = mode;
+        const aspect = widget("aspect_reference");
+        const presets = [...aspect.options.values];
+        const images = () => [...aspect.options.values].filter(value => value.startsWith("@"));
+        const first = { name: "images.image1", link: null };
+        const later = { name: "images.image3", link: null };
+        node.inputs = [first, { name: "masks.mask1", link: 9 }, later];
+        app.configuringGraph = true;
+        aspect.value = "@image3";
+        aspect.options = { ...aspect.options };
+        node.configure({ size: node.size });
+        flushFrame();
+        later.link = 12;
+        app.configuringGraph = false;
+        flushFrame();
+        assert.deepEqual(images(), ["@image3"]);
+        assert.equal(aspect.serializeValue(), "@image3");
+        aspect.options.values = presets;
+        assert.deepEqual(images(), ["@image3"]);
+        first.link = 7;
+        assert.deepEqual(images(), ["@image1", "@image3"]);
+        assert.deepEqual([...setup().widget("aspect_reference").options.values], presets);
+        later.link = null;
+        node.onConnectionsChange(LiteGraph.INPUT, node.inputs.indexOf(later), false, null, later);
+        flushFrame();
+        assert.equal(aspect.serializeValue(), "");
+        assert.deepEqual(images(), ["@image1"]);
+    }
+});
+
+test("empty preset refreshes preserve the selected ratio and connected images", () => {
+    const { node, widget, flushFrame } = setup();
+    const aspect = widget("aspect_reference");
+    node.inputs = [{ name: "images.image1", link: 7 }];
+    aspect.value = "16:9";
+    for (const presets of [[], ["None"], ["None", "@image2"]]) {
+        aspect.options.values = presets;
+        node.onConnectionsChange();
+        flushFrame();
+        assert.equal(aspect.serializeValue(), "16:9");
+        assert.ok(aspect.options.values.includes("@image1"));
+        assert.ok(!aspect.options.values.includes("@image2"));
+    }
+});
+
+test("aspect choices use numeric socket order for plain and grouped image names", () => {
+    const { node, widget } = setup();
+    node.inputs = [
+        { name: "images.image10", link: 10 }, { name: "image2", link: 2 },
+        { name: "images.image3", link: null }, { name: "videos.video1", link: 6 },
+    ];
+    const aspect = widget("aspect_reference");
+    assert.deepEqual([...aspect.options.values].slice(0, 4), ["None", "@image2", "@image10", "1:1"]);
 });
 
 test("all four areas retain the wheel in both renderers without swallowing zoom shortcuts", () => {
